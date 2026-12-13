@@ -1,0 +1,45 @@
+# Python & 打包构建
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# 虚拟环境与系统文件
+.venv/
+.venv-audio/
+.DS_Store
+Thumbs.db
+
+# 本地覆盖配置与密钥
+config/local.json
+.env
+.env.*
+
+# 运行时数据、本地数据库、缓存、日志与模型权重（绝不进入版本库）
+*.db
+*.db-wal
+*.db-shm
+*.pt
+*.pth
+*.onnx
+*.safetensors
+artist_meta_cache.json
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.json
+data/*.jsonl
+data/*.log
+data/*.pt
+data/*.pth
+data/*.bin
+data/*.onnx
+data/*.safetensors
+data/hetrec2011-lastfm-2k/
+
+# 导出日志与运行期产物（outputs/ 仅保留受控离线评测报告 eval_report.md、results.json 与曲线 SVG）
+outputs/*.jsonl
+outputs/*.log

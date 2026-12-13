@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>lxrec 推荐看板</title>
+  <style>/*__LXREC_CSS__*/</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <h1>lxrec 推荐看板</h1>
+      <span id="mode-pill" class="pill">加载中…</span>
+      <span id="sse-pill" class="pill"><span class="dot"></span>连接实时流…</span>
+    </div>
+    <div class="pills">
+      <span id="lx-pill" class="pill">洛雪 API 检查中…</span>
+      <span id="collect-pill" class="pill">采集状态未知</span>
+      <span id="catalog-pill" class="pill">曲库 0 · 发现 0</span>
+    </div>
+  </header>
+
+  <!-- 正在播放实时栏 -->
+  <section class="card np-card" id="now-playing">
+    <div class="np-main">
+      <div class="np-title-row">
+        <span id="np-status" class="pill">空闲</span>
+        <span id="np-title" class="np-title">等待洛雪播放状态…</span>
+        <span id="np-singer" class="np-singer"></span>
+      </div>
+      <div id="np-meta" class="np-meta">数据全部留在本机；推荐引擎只产出歌曲元数据，音源解析与播放由洛雪负责。</div>
+      <div class="np-bar-row">
+        <div class="progress-track"><div id="np-progress" class="progress-fill"></div></div>
+        <span id="np-time" class="np-time">00:00 / 00:00</span>
+      </div>
+    </div>
+    <div class="np-actions">
+      <button id="np-similar-btn" class="primary sm" onclick="similarFromNowPlaying()" disabled>找相似</button>
+      <button id="np-seed-btn" class="sm" onclick="addNowPlayingSeed()" disabled>+ 设为种子</button>
+      <button id="np-like-btn" class="sm" onclick="feedbackNowPlaying('like')" disabled>喜欢</button>
+      <button id="np-dislike-btn" class="sm danger" onclick="feedbackNowPlaying('dislike')" disabled>不喜欢</button>
+    </div>
+  </section>
+
+  <!-- 无感自动续播（Auto-DJ）与下一首预告 -->
+  <section class="card autodj-card" id="autodj-card">
+    <div class="autodj-head">
+      <div class="autodj-title-group">
+        <button id="autodj-toggle" class="autodj-toggle" onclick="toggleAutoDJ()" title="开启后无需手动点歌，当前曲目播到尾声时自动静默排入下一首匹配推荐">
+          <span class="dot"></span>
+          <span id="autodj-toggle-text">自动续播 Auto-DJ：关闭</span>
+        </button>
+        <span id="autodj-phase" class="pill">已关闭</span>
+        <span id="autodj-seed-pill" class="pill purple" style="display:none"></span>
+        <button id="autodj-clear-seeds" class="sm" style="display:none" onclick="autodjAction('clear_seeds')">回归个性化漫游</button>
+      </div>
+      <div class="autodj-controls">
+        <span class="muted">续播范围</span>
+        <div class="seg" role="tablist" aria-label="自动续播范围">
+          <button id="dj-scope-discover" onclick="setAutoDJScope('discover')">发现新歌</button>
+          <button id="dj-scope-mixed" class="active" onclick="setAutoDJScope('mixed')">智能混合</button>
+          <button id="dj-scope-library" onclick="setAutoDJScope('library')">曲库重温</button>
+        </div>
+        <span id="autodj-stats" class="muted num"></span>
+      </div>
+    </div>
+    <div id="autodj-nextup" class="nextup-strip">
+      <div class="muted">开启「自动续播 Auto-DJ」后，这里会预告即将自动接播的下一首歌曲与推荐理由；你无需点击即可自动连播，也可一键换歌或立即播放。</div>
+    </div>
+  </section>
+
+  <div class="grid">
+    <!-- 左列：推荐工作台 + 曲库浏览 -->
+    <div>
+      <section class="card">
+        <div class="toolbar">
+          <div class="seg" role="tablist" aria-label="推荐模式">
+            <button id="mode-personalized" class="active" onclick="setMode('personalized')">按偏好推荐</button>
+            <button id="mode-similar" onclick="setMode('similar')">种子相似推荐</button>
+          </div>
+          <div class="seg" role="tablist" aria-label="候选范围">
+            <button id="scope-discover" class="active" onclick="setScope('discover')">发现新歌</button>
+            <button id="scope-library" onclick="setScope('library')">曲库重温</button>
+            <button id="scope-mixed" onclick="setScope('mixed')">智能混合</button>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="primary sm" onclick="loadRecs()">刷新推荐</button>
+            <button class="sm" onclick="pushAll()" title="把整份列表送进洛雪“稍后播放”（不打断当前播放）">推送整份列表</button>
+            <button id="radio-btn" class="sm" onclick="toggleRadio()" title="连续按 ID 播放曲库推荐，失败自动换源跳过">▶ 连续播放</button>
+          </div>
+        </div>
+
+        <!-- 多种子栏 -->
+        <div class="seed-bar" id="seed-bar">
+          <span class="muted">未选择种子：点上方“+ 设为种子”或在下方曲库点选多首歌曲</span>
+        </div>
+
+        <div id="radio-banner"></div>
+        <div id="note-box"></div>
+        <div id="rec-list" class="rec-list">
+          <div class="muted" style="padding:12px 0">点击“刷新推荐”生成列表…</div>
+        </div>
+      </section>
+
+      <!-- 曲库与发现池浏览器 -->
+      <section class="card">
+        <div class="card-head">
+          <h2>曲库与发现候选浏览</h2>
+          <div class="seg">
+            <button id="bf-all" class="active" onclick="setBrowserFilter('all')">全部</button>
+            <button id="bf-library" onclick="setBrowserFilter('library')">我的曲库</button>
+            <button id="bf-discover" onclick="setBrowserFilter('discover')">发现候选</button>
+          </div>
+        </div>
+        <div class="browser-controls">
+          <input id="q" type="text" placeholder="输入歌名、艺人或标签筛选（留空即可直接浏览）">
+          <button class="sm" onclick="browseCatalog()">筛选</button>
+        </div>
+        <div id="browser-summary" class="muted" style="margin-bottom:6px"></div>
+        <div id="browser-list" class="browser-list"></div>
+      </section>
+    </div>
+
+    <!-- 右列：偏好画像 / 排除 / 音源健康 / 系统维护 -->
+    <div>
+      <section class="card">
+        <div class="card-head">
+          <h3>我的偏好画像</h3>
+          <span id="pref-meta" class="muted">加载中…</span>
+        </div>
+        <div id="pref-body" class="muted">暂无播放行为</div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h3>软 / 硬排除（持久化可撤销）</h3>
+          <span id="excl-count" class="muted">0 首</span>
+        </div>
+        <div id="excl-body" class="muted">暂无排除歌曲</div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h3>音源健康诊断</h3>
+          <span id="retry-meta" class="muted"></span>
+        </div>
+        <div id="health-body" class="muted">尚无推送记录</div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h3>系统状态与后台任务</h3>
+        </div>
+        <div id="job-box"></div>
+        <div id="sys-body" class="muted">加载中…</div>
+        <div class="action-grid">
+          <button id="collect-btn" class="sm" onclick="toggleCollect()">开始 / 停止采集</button>
+          <button class="sm" onclick="syncLibrary()">同步洛雪曲库</button>
+          <button class="sm primary" onclick="triggerDiscover()">扩展中文发现池</button>
+          <button class="sm" onclick="triggerEnrich()">补全艺人标签</button>
+          <button id="noise-btn" class="sm" onclick="toggleNoise('unfocused')">失焦噪音 开/关</button>
+          <button class="sm" onclick="exportEvents()">导出事件</button>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+<script>/*__LXREC_JS__*/</script>
+</body>
+</html>

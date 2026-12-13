@@ -1,0 +1,272 @@
+{
+  "_notes": "所有权重、阈值的唯一来源。代码里不得硬编码这些数字；自定义时复制为 config/local.json 并用环境变量 LXREC_CONFIG 指向它。paths：data_dir / output_dir 相对项目根；各类 *_file 的相对路径以 data_dir（数据、事件库）或 output_dir（导出、报告）为基准，所以只改这两个目录就能整体搬家。",
+  "paths": {
+    "data_dir": "data",
+    "output_dir": "outputs",
+    "db_file": "lxrec.db",
+    "catalog_file": "catalog.json",
+    "embeddings_file": "embeddings.json",
+    "interactions_file": "interactions.jsonl",
+    "truth_file": "truth.json",
+    "runtime_embeddings_file": "runtime_embeddings.json",
+    "artist_meta_cache_file": "artist_meta_cache.json",
+    "discover_cache_file": "discover_cache.json",
+    "events_export_file": "events_export.jsonl"
+  },
+  "signals": {
+    "weights": {
+      "listen_complete": 3.0,
+      "listen_effective": 1.5,
+      "listen_shallow": 0.5,
+      "mid_switch": -0.5,
+      "quick_skip": -1.0,
+      "like": 5.0,
+      "unlike": -3.0,
+      "dislike": -6.0,
+      "loop": 4.0,
+      "loop_extra": 1.0,
+      "loop_cap_per_track": 8.0,
+      "seek_back": 2.0,
+      "manual_play": 4.0,
+      "playlist_add": 4.0,
+      "impression_not_played": -0.3,
+      "abandon_after_pause": 0.0
+    },
+    "thresholds": {
+      "complete_ratio": 0.9,
+      "complete_min_seconds": 30,
+      "effective_min_ratio": 0.5,
+      "shallow_min_ratio": 0.15,
+      "mid_switch_min_seconds": 15,
+      "mid_switch_max_seconds": 60,
+      "quick_skip_seconds": 15,
+      "quick_skip_ratio": 0.10,
+      "loop_consecutive_plays": 2,
+      "seek_back_seconds": 10,
+      "seek_back_max_per_play": 1,
+      "long_pause_minutes": 10,
+      "negative_max_neutral_fraction": 0.5
+    },
+    "manual_sources": ["manual"],
+    "explicit_signals": ["like", "unlike", "dislike", "manual_play", "playlist_add"],
+    "implicit_signals": ["listen_complete", "listen_effective", "listen_shallow", "mid_switch", "quick_skip", "loop", "seek_back"],
+    "negative_vector_weight": 0.3
+  },
+  "session": {
+    "gap_minutes": 30,
+    "half_life_days": 30,
+    "saturation": {
+      "track": 12.0,
+      "artist": 24.0,
+      "genre": 60.0
+    },
+    "exclusion": {
+      "hard_skip_count": 3,
+      "soft_penalty": 0.5,
+      "soft_ttl_days": 30,
+      "hard_ttl_days": 90
+    },
+    "context_session_weight": 0.3
+  },
+  "rec": {
+    "layer_weights": {
+      "audio": 0.3,
+      "tag": 0.3,
+      "cf": 0.4
+    },
+    "popularity_weight": 0.05,
+    "audio_fallback_dim": 64,
+    "mmr_lambda": 0.7,
+    "same_artist_max": 2,
+    "max_consecutive_same_artist": 1,
+    "recent_play_penalty": 0.5,
+    "recent_play_penalty_days": 7,
+    "impression_window_days": 3,
+    "impression_floor": 0.0,
+    "impression_tolerance": 0.10,
+    "record_impressions": true,
+    "tag_artist_fallback": false,
+    "real_audio_weight": 0.5,
+    "real_audio_min_coverage": 3,
+    "candidate_pool": 300,
+    "query_top_tags": 12,
+    "query_top_items": 30,
+    "cf": {
+      "granularity": "artist",
+      "weighting": "binary",
+      "shrink": 1.0,
+      "top_k": 100
+    },
+    "tag": {
+      "expand_weight": 0.3,
+      "expand_top_k": 3
+    },
+    "exploration": {
+      "epsilon": 0.1,
+      "explore_rank_min": 30
+    },
+    "serendipity": {
+      "ratio": 0.1,
+      "min_z": 1.0,
+      "per_subgenre": 3,
+      "top_related": 3
+    }
+  },
+  "lx": {
+    "openapi_host": "127.0.0.1",
+    "openapi_port": 23330,
+    "sample_seconds": 3,
+    "replay_start_window_seconds": 0.5,
+    "replay_end_window_factor": 2.5,
+    "replay_end_window_seconds": 1.0,
+    "max_sample_gap_factor": 2.5,
+    "stutter_hold_fraction": 0.8,
+    "progress_epsilon_seconds": 0.15,
+    "forward_seek_tolerance_seconds": 2.0,
+    "collect_settle_seconds": 5,
+    "collect_grace_seconds": 15,
+    "collect_batch_gap_seconds": 0.5,
+    "attrib_ttl_days": 7,
+    "immediate_play_ttl_minutes": 10,
+    "source_retry": true,
+    "source_error_debounce_seconds": 10.0,
+    "source_error_skip_confirm_seconds": 3.5,
+    "error_recovery_grace_seconds": 6.0,
+    "source_retry_minutes": 30,
+    "source_retry_window_seconds": 120,
+    "radio_switch_grace_seconds": 12,
+    "radio_max_consecutive_failures": 5,
+    "auto_sync_library": true,
+    "auto_sync_interval_seconds": 15,
+    "import_include_temp": false,
+    "idle_watch": true,
+    "idle_threshold_seconds": 600,
+    "idle_check_seconds": 30,
+    "embed_stream_bytes": 6291456,
+    "embed_start_seconds": 15,
+    "tags_from_clap": false,
+    "tags_from_audio_features": false,
+    "tags_from_lyrics": false,
+    "push_limit": 10,
+    "scheme": "lxmusic"
+  },
+  "discover": {
+    "max_tracks": 500,
+    "per_artist_tracks": 16,
+    "max_related_artists": 36,
+    "itunes_country": "tw",
+    "itunes_fallback_countries": ["hk", "us"],
+    "timeout_seconds": 10,
+    "source_priority": ["wy", "tx", "kg", "mg", "kw"]
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 23340,
+    "auto_collect": true
+  },
+  "autodj": {
+    "enabled": false,
+    "scope": "mixed",
+    "prequeue_seconds": 25.0,
+    "prequeue_ratio": 0.75,
+    "min_played_seconds": 15.0,
+    "poll_seconds": 2.0,
+    "error_cooldown_minutes": 30.0,
+    "max_consecutive_errors": 5,
+    "context_blend_weight": 0.35
+  },
+  "dataset": {
+    "seed": 20261205,
+    "dim": 32,
+    "n_artists": 420,
+    "n_tracks": 2400,
+    "n_users": 500,
+    "plays_min": 60,
+    "plays_max": 140,
+    "sub_weight": 1.0,
+    "mood_weight": 0.35,
+    "track_noise": 0.45,
+    "audio_noise": 0.6,
+    "artist_offset_weight": 0.25,
+    "tag_missing_rate": 0.45,
+    "tag_dropout": 0.05,
+    "tag_noise": 0.10,
+    "mood_tag_rate": 0.7,
+    "audio_missing_rate": 0.20,
+    "hidden_weight": 0.45,
+    "assoc_prob": 0.35,
+    "n_assoc": 14,
+    "temperature": 0.10,
+    "pop_weight": 0.15,
+    "test_ratio": 0.2,
+    "history_days": 180,
+    "base_ts": 1796035200
+  },
+  "eval": {
+    "n_seeds": 200,
+    "n_val_seeds": 120,
+    "n_users": 200,
+    "n_conv_users": 100,
+    "n_weight_users": 60,
+    "n_stability_seeds": 20,
+    "stability_runs": 10,
+    "conv_steps": 30,
+    "initial_history": 10,
+    "weight_grid": [0.1, 0.2, 0.35, 0.5, 0.7],
+    "cf_grid": {
+      "weighting": ["binary", "count"],
+      "shrink": [0, 1, 4],
+      "top_k": [20, 100, 0]
+    },
+    "val_serendipity_weight": 0.5,
+    "sim": {
+      "ignore_list_prob": 0.3,
+      "p_skip_base": 0.55,
+      "p_skip_slope": 0.6,
+      "p_complete_base": 0.15,
+      "p_complete_slope": 0.9,
+      "p_like_base": 0.02,
+      "p_like_slope": 0.12,
+      "p_loop_base": 0.0,
+      "p_loop_slope": 0.17,
+      "p_dislike": 0.05,
+      "p_source_error": 0.05,
+      "p_abandon": 0.03,
+      "p_crash": 0.01,
+      "p_stutter": 0.08,
+      "click_temperature": 0.12
+    },
+    "weight_profiles": {
+      "default": {},
+      "implicit_x2": {
+        "listen_complete": 6.0,
+        "listen_effective": 3.0,
+        "listen_shallow": 1.0,
+        "loop": 8.0,
+        "seek_back": 4.0
+      },
+      "skip_emphasis": {
+        "quick_skip": -3.0,
+        "mid_switch": -1.0
+      },
+      "explicit_x2": {
+        "like": 10.0,
+        "manual_play": 8.0,
+        "playlist_add": 8.0,
+        "unlike": -6.0,
+        "dislike": -12.0
+      }
+    },
+    "exploration_grid": [0.0, 0.05, 0.1, 0.2],
+    "criteria": {
+      "min_artist_diversity_top20": 0.5,
+      "min_subgenres_top20": 4,
+      "max_per_artist_top20": 3,
+      "min_stability_jaccard": 0.5,
+      "max_stability_jaccard": 0.99,
+      "max_stability_relevance_drop": 0.1,
+      "cold_start_warm_ratio": 0.9,
+      "serendipity_gain_vs_best_content": 0.2
+    }
+  }
+}

@@ -1,0 +1,820 @@
+"use strict";
+
+const state = {
+  mode: "personalized",
+  scope: "discover",
+  seeds: [],          // [{id, title, singer}]
+  recs: [],
+  browserOrigin: "all",
+  status: null,
+  lastEventCount: -1,
+  lastCatalogVersion: -1,
+  npProgress: 0,
+  npDuration: 0,
+  npPlaying: false,
+  npTrackId: null,
+  npTitle: "",
+  npSinger: "",
+  sse: null,
+  pollTimer: null,
+};
+
+const api = async (method, path, body) => {
+  const res = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = text;
+    try { msg = JSON.parse(text).error || text; } catch (_e) {}
+    throw new Error(msg);
+  }
+  return JSON.parse(text);
+};
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c]));
+
+const fmtTime = (sec) => {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+};
+
+function showNote(msg, level = "") {
+  const box = document.getElementById("note-box");
+  if (!msg) { box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="note ${level}">${esc(msg)}</div>`;
+}
+
+// ---------- Mode / Scope / Seeds ----------
+function setMode(mode) {
+  state.mode = mode;
+  document.getElementById("mode-personalized").classList.toggle("active", mode === "personalized");
+  document.getElementById("mode-similar").classList.toggle("active", mode === "similar");
+  if (mode === "personalized" || state.seeds.length > 0) loadRecs();
+}
+
+function setScope(scope) {
+  state.scope = scope;
+  for (const k of ["discover", "library", "mixed"]) {
+    document.getElementById(`scope-${k}`).classList.toggle("active", scope === k);
+  }
+  loadRecs();
+}
+
+function renderSeeds() {
+  const bar = document.getElementById("seed-bar");
+  if (!state.seeds.length) {
+    bar.innerHTML = '<span class="muted">未选择种子：点上方“+ 设为种子”或在下方曲库点选多首歌曲</span>';
+    return;
+  }
+  bar.innerHTML =
+    '<span class="muted">已选种子：</span>' +
+    state.seeds.map((s) =>
+      `<span class="seed-chip">${esc(s.title)} - ${esc(s.singer)} <button onclick="removeSeed('${esc(s.id)}')" title="移除">×</button></span>`
+    ).join("") +
+    ' <button class="sm" onclick="clearSeeds()">清空种子</button>' +
+    ' <button class="sm primary" onclick="setMode(\'similar\')">用这些种子推荐</button>' +
+    ' <button class="sm" onclick="useSeedsForAutoDJ()" title="让自动续播围绕当前选中的种子曲目衔接播放">围绕种子自动续播</button>';
+}
+
+function addSeed(id, title, singer, runNow = false) {
+  if (!id) return;
+  if (!state.seeds.some((s) => s.id === id)) {
+    state.seeds.push({ id, title: title || id, singer: singer || "" });
+    renderSeeds();
+  }
+  if (runNow) {
+    state.mode = "similar";
+    document.getElementById("mode-personalized").classList.remove("active");
+    document.getElementById("mode-similar").classList.add("active");
+    loadRecs();
+  }
+}
+
+function removeSeed(id) {
+  state.seeds = state.seeds.filter((s) => s.id !== id);
+  renderSeeds();
+  if (state.mode === "similar" && state.seeds.length) loadRecs();
+}
+
+function clearSeeds() {
+  state.seeds = [];
+  renderSeeds();
+  if (state.mode === "similar") setMode("personalized");
+}
+
+// ---------- Now Playing ----------
+function renderNowPlaying(np) {
+  const stEl = document.getElementById("np-status");
+  const titleEl = document.getElementById("np-title");
+  const singerEl = document.getElementById("np-singer");
+  const metaEl = document.getElementById("np-meta");
+
+  if (!np || !np.name) {
+    state.npPlaying = false;
+    state.npTrackId = null;
+    state.npTitle = "";
+    state.npSinger = "";
+    state.npProgress = 0;
+    state.npDuration = 0;
+    stEl.className = "pill";
+    stEl.textContent = "空闲";
+    titleEl.textContent = "洛雪当前没有正在播放的歌曲";
+    singerEl.textContent = "";
+    metaEl.textContent = "在洛雪中播放任意歌曲后，这里会实时同步进度并支持一键找相似 / 反馈。";
+    updateProgressBar();
+    setNowPlayingButtons(false);
+    return;
+  }
+
+  state.npTitle = np.name;
+  state.npSinger = np.singer || "";
+  state.npTrackId = np.track_id || null;
+  state.npProgress = Number(np.progress) || 0;
+  state.npDuration = Number(np.duration) || 0;
+  state.npPlaying = np.status === "playing";
+
+  const statusMap = {
+    playing: ["ok", "播放中"],
+    paused: ["warn", "已暂停"],
+    error: ["bad", "音源错误"],
+    stoped: ["", "已停止"],
+  };
+  const [cls, label] = statusMap[np.status] || ["", np.status || "未知"];
+  stEl.className = `pill ${cls}`;
+  stEl.textContent = label;
+  titleEl.textContent = np.name;
+  singerEl.textContent = np.singer ? `— ${np.singer}` : "";
+  const bits = [];
+  if (np.albumName) bits.push(`专辑：${np.albumName}`);
+  if (np.collect) bits.push("♥ 已收藏");
+  if (np.mute) bits.push("🔇 静音（不计收听）");
+  metaEl.textContent = bits.join(" · ") || "实时同步自洛雪开放 API";
+  updateProgressBar();
+  setNowPlayingButtons(Boolean(state.npTrackId));
+}
+
+function setNowPlayingButtons(enabled) {
+  for (const id of ["np-similar-btn", "np-seed-btn", "np-like-btn", "np-dislike-btn"]) {
+    document.getElementById(id).disabled = !enabled;
+  }
+}
+
+function updateProgressBar() {
+  const pct = state.npDuration > 0 ? Math.min(100, Math.max(0, (state.npProgress / state.npDuration) * 100)) : 0;
+  document.getElementById("np-progress").style.width = `${pct.toFixed(1)}%`;
+  document.getElementById("np-time").textContent = `${fmtTime(state.npProgress)} / ${fmtTime(state.npDuration)}`;
+}
+
+setInterval(() => {
+  if (state.npPlaying && state.npDuration > 0 && state.npProgress < state.npDuration) {
+    state.npProgress = Math.min(state.npDuration, state.npProgress + 1);
+    updateProgressBar();
+  }
+}, 1000);
+
+function similarFromNowPlaying() {
+  if (!state.npTrackId) return;
+  state.seeds = [{ id: state.npTrackId, title: state.npTitle, singer: state.npSinger }];
+  renderSeeds();
+  setMode("similar");
+}
+
+function addNowPlayingSeed() {
+  if (!state.npTrackId) return;
+  addSeed(state.npTrackId, state.npTitle, state.npSinger, false);
+}
+
+async function feedbackNowPlaying(type) {
+  if (!state.npTrackId) return;
+  try {
+    await api("POST", "/api/feedback", { track_id: state.npTrackId, type });
+    showNote(`已标记《${state.npTitle}》为${type === "like" ? "喜欢" : "不喜欢（软排除）"}`, "ok");
+    await loadPrefs();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+// ---------- Auto-DJ & Next-Up Preview ----------
+function renderAutoDJ(dj) {
+  if (!dj) return;
+  const card = document.getElementById("autodj-card");
+  const toggleBtn = document.getElementById("autodj-toggle");
+  const toggleTxt = document.getElementById("autodj-toggle-text");
+  const phaseEl = document.getElementById("autodj-phase");
+  const seedPill = document.getElementById("autodj-seed-pill");
+  const clearSeedsBtn = document.getElementById("autodj-clear-seeds");
+  const statsEl = document.getElementById("autodj-stats");
+  const nextEl = document.getElementById("autodj-nextup");
+
+  const on = Boolean(dj.enabled);
+  card.classList.toggle("on", on);
+  toggleBtn.classList.toggle("on", on);
+  toggleTxt.textContent = on ? "自动续播 Auto-DJ：已开启" : "自动续播 Auto-DJ：已关闭";
+
+  const phaseCls = {
+    prequeued: "ok",
+    standby: "accent",
+    recovering: "warn",
+    paused: "warn",
+    idle_noise: "warn",
+    waiting_playback: "",
+    off: "",
+  }[dj.phase] || "";
+  phaseEl.className = `pill ${phaseCls}`;
+  phaseEl.textContent = dj.phase_label || (on ? "待命中" : "已关闭");
+
+  const seeds = dj.seed_labels || [];
+  if (seeds.length) {
+    seedPill.style.display = "inline-flex";
+    seedPill.textContent = `种子续播：${seeds.map((s) => s.title).slice(0, 2).join(" / ")}${seeds.length > 2 ? ` 等 ${seeds.length} 首` : ""}`;
+    clearSeedsBtn.style.display = "inline-block";
+  } else {
+    seedPill.style.display = "none";
+    clearSeedsBtn.style.display = "none";
+  }
+
+  for (const k of ["discover", "mixed", "library"]) {
+    const b = document.getElementById(`dj-scope-${k}`);
+    if (b) b.classList.toggle("active", dj.scope === k);
+  }
+
+  const statBits = [];
+  if (dj.queued_count) statBits.push(`已续播 ${dj.queued_count} 首`);
+  if (dj.same_song_rescued_count) statBits.push(`同歌换源 ${dj.same_song_rescued_count} 次`);
+  if (dj.recovered_count) statBits.push(`切歌补推 ${dj.recovered_count} 次`);
+  statsEl.textContent = statBits.join(" · ");
+
+  const nxt = dj.next_up;
+  if (!on && !nxt) {
+    nextEl.innerHTML =
+      '<div class="muted">开启「自动续播 Auto-DJ」后，洛雪当前歌曲播到尾声时将自动静默排入下一首匹配推荐（不打断当前歌、不抢窗口焦点）；你无需手动点播，也可以随时在此换歌或切歌。</div>';
+    return;
+  }
+  if (!nxt) {
+    nextEl.innerHTML = `<div class="muted">${esc(dj.last_action || "正在根据你的实时听歌与收藏偏好挑选下一首…")}</div>`;
+    return;
+  }
+
+  const isLib = nxt.playable_sources && nxt.playable_sources.length > 0;
+  const originBadge = isLib
+    ? `<span class="tag lib">曲库直推 ${esc(nxt.playable_sources.join("/"))}</span>`
+    : '<span class="tag discover">发现新歌</span>';
+  const queueBadge = nxt.prequeued
+    ? '<span class="pill ok">✓ 已静默预排，播完自动接播</span>'
+    : (on
+      ? `<span class="pill accent">尾声自动预排（剩余 ≤ ${Math.round(Number(dj.prequeue_seconds || 25))}s）</span>`
+      : '<span class="pill">预览</span>');
+  const reasons = (nxt.reasons || []).join("；");
+  nextEl.innerHTML = `
+    <div class="nextup-info">
+      <div class="nextup-row">
+        <span class="nextup-label">下一首预告</span>
+        <span class="nextup-title">${esc(nxt.title)}</span>
+        <span class="nextup-singer">— ${esc(nxt.singer)}</span>
+        ${originBadge}
+        ${queueBadge}
+      </div>
+      <div class="nextup-reasons">
+        ${reasons ? `推荐理由：${esc(reasons)}` : "结合你的实时口味与当前曲目挑选"}
+        ${dj.last_action ? ` · <span>${esc(dj.last_action)}</span>` : ""}
+      </div>
+    </div>
+    <div class="nextup-ops">
+      <button class="sm" onclick="autodjAction('reroll')" title="换一首下一首预告">换一首</button>
+      <button class="sm primary" onclick="autodjAction('play_now')" title="立即在洛雪切到这首歌">▶ 立即播放</button>
+      <button class="sm danger" onclick="autodjAction('dislike')" title="标记不想听（软排除）并立刻换一首">✕ 不想听</button>
+    </div>
+  `;
+}
+
+async function toggleAutoDJ() {
+  const cur = Boolean(state.status && state.status.autodj && state.status.autodj.enabled);
+  try {
+    const r = await api("POST", "/api/autodj", { enabled: !cur });
+    renderAutoDJ(r);
+    showNote(
+      r.enabled
+        ? "已开启「无感自动续播 Auto-DJ」：不打断当前曲目，播到尾声时将自动静默预排下一首。"
+        : "已关闭自动续播 Auto-DJ。",
+      r.enabled ? "ok" : ""
+    );
+    await loadStatus();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function setAutoDJScope(scope) {
+  try {
+    const r = await api("POST", "/api/autodj", { scope });
+    renderAutoDJ(r);
+    await loadStatus();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function autodjAction(action) {
+  try {
+    const r = await api("POST", "/api/autodj/action", { action });
+    renderAutoDJ(r);
+    if (r.last_action) showNote(r.last_action, "ok");
+    if (action === "dislike") await loadPrefs();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function useSeedsForAutoDJ() {
+  if (!state.seeds.length) return;
+  try {
+    const r = await api("POST", "/api/autodj", {
+      enabled: true,
+      seed_ids: state.seeds.map((s) => s.id),
+    });
+    renderAutoDJ(r);
+    showNote(`Auto-DJ 已围绕 ${state.seeds.length} 首种子开启自动续播（随时可一键回归个性化漫游）。`, "ok");
+    await loadStatus();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+// ---------- Recommendations ----------
+async function loadRecs() {
+  try {
+    const params = new URLSearchParams({ mode: state.mode, scope: state.scope, n: "12" });
+    if (state.mode === "similar") {
+      if (!state.seeds.length) {
+        showNote("请先选择至少 1 首种子歌（可点顶部正在播放的“找相似”，或在下方曲库点击“+ 种子”）。", "warn");
+        return;
+      }
+      params.set("seed_ids", state.seeds.map((s) => s.id).join(","));
+      params.set("seed_id", state.seeds[0].id);
+    }
+    const r = await api("GET", `/api/recommendations?${params.toString()}`);
+    state.recs = r.items || [];
+    const notes = [];
+    if (r.note) notes.push(`<div class="note">${esc(r.note)}</div>`);
+    if (r.degraded) notes.push(`<div class="note warn">音频层说明：${esc(r.degraded)}</div>`);
+    document.getElementById("note-box").innerHTML = notes.join("");
+    renderRecs();
+    await loadPrefs();
+  } catch (e) {
+    showNote(e.message, "bad");
+  }
+}
+
+function renderRecs() {
+  const el = document.getElementById("rec-list");
+  if (!state.recs.length) {
+    el.innerHTML = '<div class="muted" style="padding:12px 0">当前范围下没有候选：试试点击右侧“扩展中文发现池”或切换至“智能混合”。</div>';
+    return;
+  }
+  el.innerHTML = state.recs.map((x) => {
+    const isLib = x.playable_sources && x.playable_sources.length > 0;
+    const originBadge = isLib
+      ? `<span class="tag lib" title="曲库内条目，按 ID 精确播放">曲库直推 ${esc(x.playable_sources.join("/"))}</span>`
+      : '<span class="tag discover" title="库外发现新歌，经洛雪跨源搜索播放">发现新歌</span>';
+    const genreBadge = x.subgenre || x.genre
+      ? `<span class="tag neutral">${esc(x.subgenre || x.genre)}</span>` : "";
+    const srcWarn = x.source_warning ? `<span class="tag warn">${esc(x.source_warning)}</span>` : "";
+    const parts = Object.entries(x.parts || {})
+      .filter(([k, v]) => v > 0.001)
+      .map(([k, v]) => `${k}:${v.toFixed(2)}`)
+      .join(" · ");
+    const reasons = (x.reasons || []).join("；");
+    return `
+      <div class="rec-item">
+        <div class="rec-rank">${x.rank}</div>
+        <div style="min-width:0">
+          <div class="rec-title-row">
+            <span class="rec-title">${esc(x.title)}</span>
+            <span class="rec-singer">${esc(x.singer)}</span>
+            ${originBadge}
+            ${genreBadge}
+            ${srcWarn}
+          </div>
+          <div class="rec-sub">
+            ${x.album ? `<span>专辑：${esc(x.album)}</span>` : ""}
+            <span class="num">得分 ${Number(x.score).toFixed(3)}</span>
+            ${parts ? `<span class="num">(${esc(parts)})</span>` : ""}
+            <span>来源：${esc(x.recommend_source)}</span>
+          </div>
+          ${reasons ? `<div class="rec-reasons">${esc(reasons)}</div>` : ""}
+        </div>
+        <div class="rec-ops">
+          <button class="sm primary" onclick="playNow(${x.rank})" title="立即在洛雪播放">▶</button>
+          <button class="sm" onclick="pushOne(${x.rank})" title="加入稍后播放队列">+ 稍后</button>
+          <button class="sm" onclick="fb(${x.rank},'like')" title="喜欢">♥</button>
+          <button class="sm danger" onclick="fb(${x.rank},'dislike')" title="不喜欢（软排除）">✕</button>
+          <button class="sm" onclick="seedFromRec(${x.rank})" title="加入种子">+ 种子</button>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+const recByRank = (rank) => state.recs.find((i) => i.rank === rank);
+
+function seedFromRec(rank) {
+  const x = recByRank(rank);
+  if (x) addSeed(x.track_id, x.title, x.singer, false);
+}
+
+async function fb(rank, type) {
+  const x = recByRank(rank);
+  if (!x) return;
+  try {
+    await api("POST", "/api/feedback", { track_id: x.track_id, type });
+    showNote(`已反馈《${x.title}》：${type === "like" ? "喜欢" : "不喜欢（软排除）"}`, "ok");
+    await loadPrefs();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function playNow(rank) {
+  const x = recByRank(rank);
+  if (!x) return;
+  try {
+    const r = await api("POST", "/api/push", {
+      items: [{ track_id: x.track_id, recommend_source: x.recommend_source, strategy_id: x.strategy_id, rank_position: x.rank }],
+      play_later: false,
+    });
+    const y = (r.results || [])[0] || {};
+    showNote(y.opened ? `已发送到洛雪立即播放：《${x.title} - ${x.singer}》` : `发送失败：${y.error || "未知错误"}`, y.opened ? "ok" : "bad");
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function pushOne(rank) {
+  const x = recByRank(rank);
+  if (!x) return;
+  try {
+    const r = await api("POST", "/api/push", {
+      items: [{ track_id: x.track_id, recommend_source: x.recommend_source, strategy_id: x.strategy_id, rank_position: x.rank }],
+      play_later: true,
+    });
+    const y = (r.results || [])[0] || {};
+    showNote(y.opened ? `已加入稍后播放：《${x.title} - ${x.singer}》` : `推送失败：${y.error || "未知错误"}`, y.opened ? "ok" : "bad");
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function pushAll() {
+  if (!state.recs.length) return;
+  try {
+    const r = await api("POST", "/api/push", {
+      items: state.recs.map((x) => ({
+        track_id: x.track_id, recommend_source: x.recommend_source, strategy_id: x.strategy_id, rank_position: x.rank,
+      })),
+      play_later: true,
+    });
+    const ok = (r.results || []).filter((y) => y.opened).length;
+    showNote(`已推送 ${ok}/${r.results.length} 首到洛雪“稍后播放”队列。`, ok ? "ok" : "bad");
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function toggleRadio() {
+  const on = Boolean(state.status && state.status.radio && state.status.radio.on);
+  try {
+    if (on) {
+      await api("POST", "/api/radio", { on: false });
+      showNote("连续播放已停止。", "");
+    } else {
+      const payload = {
+        on: true,
+        n: 10,
+        mode: state.mode === "similar" && state.seeds.length ? "similar" : "personalized",
+        seed_ids: state.mode === "similar" ? state.seeds.map((s) => s.id) : [],
+        seed_id: state.mode === "similar" && state.seeds.length ? state.seeds[0].id : undefined,
+      };
+      const r = await api("POST", "/api/radio", payload);
+      showNote(`连续播放已启动：${r.note || ""}`, "ok");
+    }
+    await loadStatus();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+// ---------- Catalog Browser ----------
+function setBrowserFilter(origin) {
+  state.browserOrigin = origin;
+  for (const k of ["all", "library", "discover"]) {
+    document.getElementById(`bf-${k}`).classList.toggle("active", origin === k);
+  }
+  browseCatalog();
+}
+
+async function browseCatalog() {
+  const q = document.getElementById("q").value.trim();
+  const params = new URLSearchParams({ q, limit: "60" });
+  if (state.browserOrigin !== "all") params.set("origin", state.browserOrigin);
+  try {
+    const r = await api("GET", `/api/catalog?${params.toString()}`);
+    const items = r.items || [];
+    document.getElementById("browser-summary").textContent =
+      `共匹配 ${r.total ?? items.length} 首（显示前 ${items.length} 首）`;
+    const box = document.getElementById("browser-list");
+    if (!items.length) {
+      box.innerHTML = '<div class="muted" style="padding:12px">没有匹配的歌曲</div>';
+      return;
+    }
+    box.innerHTML = items.map((t) => {
+      const badge = t.playable_sources && t.playable_sources.length
+        ? `<span class="tag lib">${esc(t.playable_sources.join("/"))}</span>`
+        : '<span class="tag discover">发现</span>';
+      return `
+        <div class="browser-row">
+          <div style="min-width:0">
+            <b>${esc(t.title)}</b> <span class="muted">- ${esc(t.singer)}</span>
+            ${badge}
+            ${t.subgenre ? `<span class="tag neutral">${esc(t.subgenre)}</span>` : ""}
+          </div>
+          <div style="display:flex;gap:4px;flex-shrink:0">
+            <button class="sm" onclick='addSeed(${JSON.stringify(t.id)},${JSON.stringify(t.title)},${JSON.stringify(t.singer)},false)'>+ 种子</button>
+            <button class="sm primary" onclick='addSeed(${JSON.stringify(t.id)},${JSON.stringify(t.title)},${JSON.stringify(t.singer)},true)'>找相似</button>
+          </div>
+        </div>`;
+    }).join("");
+  } catch (e) {
+    document.getElementById("browser-summary").textContent = e.message;
+  }
+}
+
+// ---------- Preferences & Exclusions ----------
+const SIGNAL_META = {
+  like:             { label: "♥ 收藏/喜欢",   cls: "ok",      tip: "红心收藏或曲库新增收藏（+5.0，并撤销排除）" },
+  playlist_add:     { label: "＋ 加入歌单",   cls: "ok",      tip: "加入自建歌单（+4.0）" },
+  listen_complete:  { label: "✓ 完播",       cls: "ok",      tip: "收听 ≥ 90% 且 ≥ 30 秒（+3.0）" },
+  listen_effective: { label: "◐ 有效收听",   cls: "accent",  tip: "收听 50%–90%（+1.5）" },
+  listen_shallow:   { label: "◔ 半听",       cls: "neutral", tip: "收听 15%–50%（+0.5）" },
+  loop:             { label: "↻ 单曲重播",   cls: "purple",  tip: "单曲循环或连续重播（+4.0 起）" },
+  seek_back:        { label: "↺ 回听片段",   cls: "accent",  tip: "拉进度条回退 ≥ 10 秒重听（+2.0）" },
+  manual_play:      { label: "▶ 主动点播",   cls: "accent",  tip: "主动发起的立即播放（+4.0）" },
+  mid_switch:       { label: "⏭ 中途切歌",   cls: "warn",    tip: "听 15–60 秒后切走（-0.5，软排除）" },
+  quick_skip:       { label: "⚡ 快切跳过",   cls: "warn",    tip: "不足 15 秒或不足 10% 切走（-1.0，软排除，3 次硬排除）" },
+  unlike:           { label: "♡ 取消收藏",   cls: "warn",    tip: "取消红心收藏（-3.0）" },
+  dislike:          { label: "✕ 不喜欢",     cls: "bad",     tip: "显式不喜欢（-6.0，软排除）" },
+};
+const SIGNAL_ORDER = [
+  "like", "playlist_add", "listen_complete", "listen_effective", "listen_shallow",
+  "loop", "seek_back", "manual_play", "mid_switch", "quick_skip", "unlike", "dislike",
+];
+
+async function loadPrefs() {
+  try {
+    const p = await api("GET", "/api/preferences");
+    const counts = p.signal_counts || {};
+    const activeSignals = Object.entries(counts)
+      .filter(([k, v]) => k !== "impression" && Number(v) > 0);
+    const totalFeedback = activeSignals.reduce((acc, [, v]) => acc + Number(v), 0);
+    document.getElementById("pref-meta").textContent = `${totalFeedback} 条有效行为 · ${p.sessions} 个会话`;
+    const listHtml = (arr) => arr && arr.length
+      ? `<ul class="kv-list">${arr.slice(0, 6).map(([k, v]) => `<li><span>${esc(k)}</span><span class="muted num">${Number(v).toFixed(1)}</span></li>`).join("")}</ul>`
+      : '<div class="muted" style="margin:4px 0 8px">暂无</div>';
+
+    const orderedKeys = [
+      ...SIGNAL_ORDER.filter((k) => Number(counts[k] || 0) > 0),
+      ...activeSignals.map(([k]) => k).filter((k) => !SIGNAL_ORDER.includes(k)),
+    ];
+    const excl = p.excluded || [];
+    const chips = orderedKeys.map((k) => {
+      const m = SIGNAL_META[k] || { label: k, cls: "neutral", tip: k };
+      return `<span class="sig-chip ${m.cls}" title="${esc(m.tip)}">${esc(m.label)} <b>${counts[k]}</b></span>`;
+    });
+    if (excl.length) {
+      chips.push(`<span class="sig-chip bad" title="当前生效的软/硬排除曲目数">🚫 已排除 <b>${excl.length}</b></span>`);
+    }
+    const sigHtml = chips.length
+      ? `<div class="signal-grid">${chips.join("")}</div>`
+      : '<div class="muted" style="margin-top:4px">等待你的听歌完播、快切或收藏行为自动累积…</div>';
+
+    document.getElementById("pref-body").innerHTML = `
+      <b>常听艺人</b>${listHtml(p.top_artists)}
+      <b>偏好流派 / 子流派</b>${listHtml(p.top_subgenres)}
+      <b>偏好标签</b>
+      <div style="margin:4px 0 10px">${(p.top_tags || []).slice(0, 10).map(([k]) => `<span class="tag">${esc(k)}</span>`).join(" ") || '<span class="muted">暂无</span>'}</div>
+      <b>已生效的行为反馈</b>
+      ${sigHtml}
+      <div class="muted" style="margin-top:6px">每次完播、半听、快切、回听、红心收藏与新增歌单都会实时更新口味权重与 Auto-DJ 下一首。</div>
+    `;
+
+    document.getElementById("excl-count").textContent = `${excl.length} 首`;
+    document.getElementById("excl-body").innerHTML = excl.length
+      ? excl.map((x) => `
+          <div class="excl-row">
+            <div>
+              <span class="tag ${x.hard ? "warn" : "neutral"}">${x.hard ? "硬排除" : "软排除"}</span>
+              <span>${esc(x.name)}</span>
+              <span class="muted">${x.disliked ? "不喜欢" : `跳过 ${x.skip_count} 次`}</span>
+            </div>
+            <button class="sm" onclick='revokeTrack(${JSON.stringify(x.track_id)})'>撤销</button>
+          </div>`).join("")
+      : '<div class="muted">暂无排除歌曲</div>';
+  } catch (_e) {}
+}
+
+async function revokeTrack(trackId) {
+  try {
+    await api("POST", "/api/revoke", { track_id: trackId });
+    showNote("已撤销排除并持久化写入本地事件库。", "ok");
+    await loadPrefs();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+// ---------- Status / Health / Jobs ----------
+function applyStatus(s) {
+  state.status = s;
+  const modePill = document.getElementById("mode-pill");
+  modePill.className = `pill ${s.mode === "demo" ? "warn" : "accent"}`;
+  modePill.textContent = s.mode === "demo" ? "演示模式" : "真实模式";
+
+  const lxPill = document.getElementById("lx-pill");
+  lxPill.className = `pill ${s.lx_open_api && s.lx_open_api.reachable ? "ok" : "bad"}`;
+  lxPill.innerHTML = `<span class="dot"></span>${s.lx_open_api && s.lx_open_api.reachable ? "洛雪已连" : "洛雪未连"}`;
+
+  const colPill = document.getElementById("collect-pill");
+  colPill.className = `pill ${s.collecting ? "ok" : "warn"}`;
+  colPill.innerHTML = `<span class="dot"></span>${s.collecting ? "采集中" : "采集未开"}`;
+  document.getElementById("collect-btn").textContent = s.collecting ? "停止采集" : "开始采集";
+
+  const libN = s.library ? (s.library.library_tracks ?? s.library.tracks_with_entries ?? 0) : 0;
+  const discN = s.library ? (s.library.discover_tracks ?? 0) : 0;
+  document.getElementById("catalog-pill").textContent = `曲库 ${libN} · 发现 ${discN}`;
+
+  // Radio banner & button
+  const radio = s.radio || {};
+  const radioBtn = document.getElementById("radio-btn");
+  radioBtn.textContent = radio.on ? `■ 停止连续播放 (${radio.played || 0}/${radio.n || 0})` : "▶ 连续播放";
+  radioBtn.classList.toggle("danger", Boolean(radio.on));
+  document.getElementById("radio-banner").innerHTML = radio.on || radio.note
+    ? `<div class="note ${radio.on ? "ok" : ""}">连续播放：${esc(radio.note || (radio.on ? "进行中" : ""))}</div>` : "";
+
+  // Now playing & Auto-DJ
+  if (s.now_playing !== undefined) renderNowPlaying(s.now_playing);
+  if (s.autodj) renderAutoDJ(s.autodj);
+
+  // Source health
+  renderSourceHealth(s.source_health || {}, s.retry_stats || {});
+
+  // Background jobs
+  renderJobs(s.jobs || {});
+
+  // System details
+  const L = s.layers || {};
+  const col = s.collector || {};
+  const sync = s.auto_sync || {};
+  const noise = s.external_noise || [];
+  document.getElementById("noise-btn").textContent = noise.includes("unfocused") ? "关闭失焦噪音" : "开启失焦噪音";
+  document.getElementById("sys-body").innerHTML = `
+    <div>洛雪 API：${esc((s.lx_open_api || {}).message || "未知")}</div>
+    <div>采集统计：${s.collecting ? `采样 ${(col.stats || {}).samples || 0} 次 · 识别 ${(col.stats || {}).plays || 0} 次播放 · 重连 ${(col.stats || {}).reconnects || 0} 次 · 音源报错 ${s.source_errors || 0} 次` : "未运行"}</div>
+    <div>曲库监听：${sync.enabled ? `已启用（已同步 ${sync.sync_count || 0} 次）` : "关闭"} · 空闲检测：${s.idle_watch ? "已启用" : "关闭"}${noise.length ? ` · 当前噪音：${esc(noise.join(", "))}` : ""}</div>
+    <div>三层引擎：音频 ${esc((L.audio || {}).provider || "-")}（覆盖 ${(L.audio || {}).coverage || 0}）· 标签 ${(L.tag || {}).n_tags || 0} 个 · 协同 ${L.cf ? `${L.cf.n_items} 条目` : "智能跳过（零重合）"}</div>
+    ${s.startup_seconds != null ? `<div>服务启动耗时：${Number(s.startup_seconds).toFixed(2)}s</div>` : ""}
+    ${(col.last_error || s.last_error) ? `<div style="color:var(--bad)">最近错误：${esc(col.last_error || s.last_error)}</div>` : ""}
+  `;
+
+  // Auto-refresh preferences / catalog when data changes
+  if (state.lastEventCount !== -1 && s.n_events !== state.lastEventCount) {
+    loadPrefs();
+  }
+  state.lastEventCount = s.n_events;
+  if (state.lastCatalogVersion !== -1 && s.catalog_version !== state.lastCatalogVersion) {
+    browseCatalog();
+  }
+  state.lastCatalogVersion = s.catalog_version;
+}
+
+function renderSourceHealth(health, retryStats) {
+  document.getElementById("retry-meta").textContent =
+    retryStats.retried ? `自动换源 ${retryStats.switched_source || 0}/${retryStats.retried} 次` : "";
+  const names = { wy: "网易云", tx: "QQ音乐", kg: "酷狗", mg: "咪咕", kw: "酷我" };
+  const keys = ["wy", "tx", "kg", "mg", "kw"];
+  const badges = keys.map((k) => {
+    const h = health[k] || { ok: 0, fail: 0, status: "unknown" };
+    const total = (h.ok || 0) + (h.fail || 0);
+    const label = total ? `${h.ok}✓/${h.fail}✕` : "待测";
+    return `<span class="src-badge ${esc(h.status || "")}" title="${esc(h.last_error_title ? "最近失败：" + h.last_error_title : names[k])}"><b>${esc(names[k] || k)}</b> (${esc(k)}) ${label}</span>`;
+  });
+  document.getElementById("health-body").innerHTML =
+    `<div class="health-grid">${badges.join("")}</div>` +
+    '<div class="muted" style="margin-top:6px">推送曲库歌曲时会自动优先健康度更高的音源，并绕开连续报错的坏源。</div>';
+}
+
+function renderJobs(jobs) {
+  const entries = Object.entries(jobs).filter(([, j]) => j && (j.running || j.message));
+  const box = document.getElementById("job-box");
+  if (!entries.length) { box.innerHTML = ""; return; }
+  box.innerHTML = entries.map(([name, j]) => {
+    const pct = j.total > 0 ? Math.round((j.done / j.total) * 100) : (j.running ? 30 : 100);
+    const title = name === "discover" ? "发现新歌" : (name === "enrich" ? "标签补全" : name);
+    return `
+      <div class="job-box">
+        <div style="display:flex;justify-content:space-between">
+          <b>${esc(title)}：${j.running ? "后台运行中…" : (j.error ? "失败" : "已完成")}</b>
+          <span class="muted num">${j.total ? `${j.done}/${j.total}` : ""}</span>
+        </div>
+        <div class="muted" style="margin-top:2px">${esc(j.error || j.message || "")}</div>
+        ${j.running ? `<div class="progress-track" style="margin-top:6px"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
+      </div>`;
+  }).join("");
+}
+
+async function loadStatus() {
+  try {
+    const s = await api("GET", "/api/status");
+    applyStatus(s);
+  } catch (_e) {}
+}
+
+// ---------- Actions ----------
+async function toggleCollect() {
+  const cur = Boolean(state.status && state.status.collecting);
+  try {
+    const r = await api("POST", "/api/collect", { on: !cur });
+    showNote(`采集${r.collecting ? "已开始" : "已停止"}：${r.message}`, "ok");
+    await loadStatus();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function syncLibrary() {
+  try {
+    const r = await api("POST", "/api/import", {});
+    const src = Object.entries(r.sources || {}).map(([k, v]) => `${k} ${v}`).join("、");
+    showNote(`已同步洛雪曲库：${r.tracks} 首、${r.playable} 条可精确播放（${src || "无"}）。`, "ok");
+    await loadStatus();
+    await browseCatalog();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function triggerDiscover() {
+  try {
+    const r = await api("POST", "/api/discover", { async: true });
+    showNote(r.started ? "已启动后台发现任务，完成后将自动刷新发现候选池。" : (r.message || "发现任务已在运行中。"), "ok");
+    await loadStatus();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function triggerEnrich() {
+  try {
+    const r = await api("POST", "/api/enrich", { async: true });
+    showNote(r.started ? "已启动后台艺人标签补全（不会卡顿页面）。" : (r.message || "标签补全任务已在运行中。"), "ok");
+    await loadStatus();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function toggleNoise(kind) {
+  const active = Boolean(state.status && (state.status.external_noise || []).includes(kind));
+  try {
+    await api("POST", "/api/noise", { kind, active: !active });
+    await loadStatus();
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+function exportEvents() { location.href = "/api/export"; }
+
+// ---------- Real-time SSE with fallback polling ----------
+function connectStream() {
+  const pill = document.getElementById("sse-pill");
+  if (typeof EventSource === "undefined") {
+    pill.textContent = "轮询刷新";
+    startPolling();
+    return;
+  }
+  try {
+    const es = new EventSource("/api/stream");
+    state.sse = es;
+    es.onopen = () => {
+      pill.className = "pill ok";
+      pill.innerHTML = '<span class="dot"></span>实时已连';
+      stopPolling();
+    };
+    es.addEventListener("status", (ev) => {
+      try { applyStatus(JSON.parse(ev.data)); } catch (_e) {}
+    });
+    es.onerror = () => {
+      pill.className = "pill warn";
+      pill.innerHTML = '<span class="dot"></span>重连中…';
+      startPolling();
+    };
+  } catch (_e) {
+    startPolling();
+  }
+}
+
+function startPolling() {
+  if (state.pollTimer) return;
+  state.pollTimer = setInterval(loadStatus, 5000);
+}
+
+function stopPolling() {
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+}
+
+// ---------- Boot ----------
+document.getElementById("q").addEventListener("keydown", (e) => { if (e.key === "Enter") browseCatalog(); });
+(async () => {
+  renderSeeds();
+  await loadStatus();
+  if (state.status && state.status.library && state.status.library.discover_tracks === 0) {
+    state.scope = "mixed";
+    for (const k of ["discover", "library", "mixed"]) {
+      document.getElementById(`scope-${k}`).classList.toggle("active", state.scope === k);
+    }
+  }
+  await Promise.all([loadPrefs(), browseCatalog(), loadRecs()]);
+  connectStream();
+})();

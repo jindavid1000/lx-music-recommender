@@ -1,0 +1,1568 @@
+"""本地 HTTP 服务：推荐 API、实时 SSE 推送、后台任务、音源健康路由、推荐电台与零依赖实时看板。
+
+默认只绑定 127.0.0.1；不设鉴权（仅本机使用）。两种模式：
+- --demo：用受控合成曲库演示完整流程；
+- 默认（真实模式）：自动同步洛雪曲库（WAL 安全只读）+ 公开元数据华语发现池 + 默认后台行为采集 +
+  macOS 空闲检测，事件落在本地 SQLite。
+"""
+from __future__ import annotations
+
+import json
+import random
+import signal
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from .catalog import Catalog, Track, normalize_key
+from .config import Config
+from .data import generator as G
+from .lx import openapi, pusher
+from .lx.autodj import AutoDJController
+from .lx.library import find_lx_db, import_library, load_rows
+from .lx.watchers import IdleWatcher, LibrarySyncWatcher
+from .rec.audio_layer import feature_map, hash_tags
+from .rec.engine import Engine
+from .rec.rerank import RecContext, Recommendation
+from .signals.collector import Collector, PlayTracker
+from .signals.pipeline import SignalProcessor
+from .signals.rules import (END_ERROR, EV_DISLIKE, EV_IMPRESSION, EV_LIKE, EV_PLAYLIST_ADD, EV_PLAY_END,
+                            EV_REVOKE_EXCLUSION, EV_SOURCE_ERROR, EV_UNLIKE, explicit_event)
+from .signals.store import EventStore
+from .web import INDEX_HTML, load_dashboard_html
+
+MAX_N = 50
+NOISE_KINDS = ("unfocused", "headphones_off")
+FEEDBACK_TYPES = {"like": EV_LIKE, "unlike": EV_UNLIKE, "dislike": EV_DISLIKE, "playlist_add": EV_PLAYLIST_ADD}
+SCOPES = ("mixed", "discover", "library")
+KNOWN_SOURCES = ("wy", "tx", "kg", "mg", "kw")
+
+
+def _log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+class App:
+    def __init__(self, cfg: Config, demo: bool = False):
+        t0 = time.time()
+        self.cfg = cfg if demo else cfg.override("rec.tag_artist_fallback", True)   # 真实模式：同艺人当标签兜底
+        cfg = self.cfg
+        self.demo = demo
+        self.lock = threading.RLock()               # 采集线程、后台任务线程与 HTTP 线程共享目录/偏好
+        self._job_lock = threading.Lock()
+        self._stream_cond = threading.Condition()
+        self._stream_seq = 0
+        self.catalog_version = 1
+        self.cf_note = ""
+        self.runtime_path = cfg.path("paths.data_dir") / "runtime_catalog.json"
+        catalog, interactions, cf_alias = self._load_catalog()
+        self.catalog: Catalog = catalog
+        self.runtime_embeddings_path = cfg.path("paths.runtime_embeddings_file")
+        # 真实模式：有 CLAP 向量时音频层说真话；没有时“音频层”只是标签哈希，不该占权重
+        if not demo:
+            covered = sum(1 for tid in catalog.audio if tid in catalog.tracks)
+            weights = dict(cfg.get("rec.layer_weights", {}))
+            weights["audio"] = (float(cfg.get("rec.real_audio_weight", 0.5))
+                                if covered >= int(cfg.get("rec.real_audio_min_coverage", 3)) else 0.0)
+            cfg = cfg.override("rec.layer_weights", weights)
+            self.cfg = cfg
+        if cf_alias is not None:
+            from .rec.cf_layer import CFLayer
+
+            cf = CFLayer.build(interactions, cfg, cf_alias) if interactions else None
+            self.engine = Engine.build(catalog, cfg, cf=cf)
+        else:
+            self.engine = Engine.build(catalog, cfg, interactions)
+        self._ensure_features()                  # 目录条目要有同维度特征向量，偏好与多样性去重才用得上
+        self.store = EventStore(None if demo else cfg.path("paths.db_file"))
+        self.processor = SignalProcessor(catalog, cfg, self.engine.audio.vectors, self.store)
+        # 精确播放失败记录与音源健康统计（均持久化在 EventStore.state）
+        self.entry_failures: Dict[Tuple[str, str, str], float] = {}
+        self.source_health: Dict[str, Dict[str, Any]] = {}
+        self.retry_stats = {"retried": 0, "switched_source": 0, "search_rescued": 0}
+        self._exact_pushed: Dict[str, Tuple[float, Dict[str, Any], Dict[str, Any]]] = {}
+        self._search_rescued: Dict[str, float] = {}
+        self._list_membership: Optional[Dict[str, Any]] = self._load_list_membership()
+        self._load_entry_failures()
+        self._load_source_health()
+        self.last_error: Optional[str] = None
+        self.jobs: Dict[str, Dict[str, Any]] = {}
+        self.radio: Dict[str, Any] = {"on": False, "n": 0, "played": 0, "current": None, "history": [], "note": ""}
+        self._radio_cond = threading.Condition()
+        self._radio_outcome: Dict[str, str] = {}     # track_id → done / failed
+        self._radio_thread: Optional[threading.Thread] = None
+        self.tracker = PlayTracker(cfg, resolver=self.resolve)
+        self.collector: Optional[Collector] = None
+        self.idle_watcher: Optional[IdleWatcher] = None
+        self.sync_watcher: Optional[LibrarySyncWatcher] = None
+        self.host = str(cfg.get("lx.openapi_host", "127.0.0.1"))
+        self.port = int(cfg.get("lx.openapi_port", 23330))
+        self.autodj = AutoDJController(self)
+        self._listeners: List[Callable[[List[Dict[str, Any]]], None]] = [
+            self._health_watch, self._retry_watch, self._radio_watch, self.autodj.on_events, self._notify_events
+        ]
+        self.startup_seconds = round(time.time() - t0, 3)
+
+    # ---------- 实时流通知 ----------
+    def notify_stream(self) -> None:
+        with self._stream_cond:
+            self._stream_seq += 1
+            self._stream_cond.notify_all()
+
+    def _notify_events(self, _events: List[Dict[str, Any]]) -> None:
+        self.notify_stream()
+
+    # ---------- 目录 ----------
+    def _load_catalog(self) -> Tuple[Catalog, list, Optional[Dict[str, str]]]:
+        if self.demo:
+            bundle = G.ensure_bundle(self.cfg)
+            train, _test, _counts = G.split_interactions(
+                bundle["interactions"], float(self.cfg.get("dataset.test_ratio", 0.2)))
+            return bundle["catalog"], train, None
+        catalog = Catalog.load(self.runtime_path) if self.runtime_path.exists() else Catalog({})
+        emb_path = self.cfg.path("paths.runtime_embeddings_file")
+        if emb_path.exists():
+            try:
+                catalog.audio.update(json.loads(emb_path.read_text(encoding="utf-8")))
+                catalog.meta["embedding_provider"] = "clap"
+            except ValueError:
+                pass                                  # 坏文件就当没有向量
+        interactions: list = []
+        cf_alias: Optional[Dict[str, str]] = None
+        hetrec_dir = self.cfg.path("paths.data_dir") / "hetrec2011-lastfm-2k"
+        if (hetrec_dir / "user_artists.dat").exists() and (hetrec_dir / "artists.dat").exists():
+            # 公开协同表是艺人粒度：先检查与当前曲库有无艺人重合；重合为 0 时智能跳过 131 万对全量构建，
+            # 将真实模式启动耗时从 ~1.9s 降到 <0.1s
+            from .data.lastfm_adapter import read_rows
+
+            artists = {r[0]: normalize_key(r[1].strip()) for r in read_rows(hetrec_dir / "artists.dat") if len(r) >= 2}
+            artist_keys = set(artists.values())
+            cf_alias = {tid: normalize_key(t.artist_name) for tid, t in catalog.tracks.items() if t.artist_name}
+            overlap = sum(1 for key in set(cf_alias.values()) if key in artist_keys)
+            if overlap > 0:
+                interactions = [{"user": r[0], "track": artists[r[1]], "weight": float(r[2])}
+                                for r in read_rows(hetrec_dir / "user_artists.dat") if len(r) >= 3 and r[1] in artists]
+                self.cf_note = f"已加载 HetRec 2011（匹配 {overlap} 位艺人）"
+            else:
+                self.cf_note = "HetRec 2011 与当前曲库艺人重合为 0，已智能跳过"
+        return catalog, interactions, cf_alias
+
+    def _current_audio_dim(self) -> int:
+        return self.engine.audio.dim or int(self.cfg.get("rec.audio_fallback_dim", 64) or 64)
+
+    def _is_clap_mode(self) -> bool:
+        return str(self.catalog.meta.get("embedding_provider", "")).startswith("clap")
+
+    def resolve(self, title: str, singer: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """采集器回调：把“歌名+歌手”解析成目录歌曲，并带上推荐归因（线程安全、维度严格对齐）。"""
+        with self.lock:
+            existed = self.catalog.lookup_key(title, singer) is not None
+            track = self.catalog.get_or_create(title, singer)
+            if not existed:
+                track.origin = "library"
+            if self.engine.audio.vector(track.id) is None:     # 新歌特征向量必须与现有音频层维度一致（如 CLAP 512 维）
+                dim = self._current_audio_dim()
+                vec = [0.0] * dim if self._is_clap_mode() else hash_tags(track.tags or [track.id], dim)
+                self.engine.audio.add(track.id, vec)
+                self.engine.diversity[track.id] = self.engine.audio.vector(track.id)
+                self.processor.pref.features = self.engine.audio.vectors
+                if not existed:
+                    self.engine.rebuild_tag_and_meta()
+                    self.catalog_version += 1
+                self.processor.pref.rebuild()
+                if not self.demo:
+                    self.catalog.save(self.runtime_path)
+            push = self.store.find_push(track.key, float(self.cfg.get("lx.attrib_ttl_days", 7)))
+        if not existed:
+            self.notify_stream()
+        return track.id, push
+
+    def _ensure_features(self) -> None:
+        """目录里还没有特征向量的歌：音频层是真向量（CLAP）时补同维零向量（中性）；否则用同维标签哈希。"""
+        dim = self._current_audio_dim()
+        real_audio = self._is_clap_mode()
+        added = False
+        for tid, track in self.catalog.tracks.items():
+            vec = self.engine.audio.vector(tid)
+            if vec is None or len(vec) != dim:
+                self.engine.audio.set(tid, [0.0] * dim if real_audio else hash_tags(track.tags or [tid], dim))
+                added = True
+        if added:
+            self.engine.diversity = feature_map(self.catalog, self.engine.audio)
+
+    def _rebuild_indices(self) -> None:
+        """曲库、标签、向量变更后热更新全部推荐索引（调用方须持有 self.lock）。"""
+        self._ensure_features()
+        self.engine.rebuild_tag_and_meta()
+        if hasattr(self, "processor") and self.processor is not None:
+            self.processor.pref.features = self.engine.audio.vectors
+            self.processor.pref.rebuild()
+        self.catalog_version += 1
+
+    def set_embedding(self, track_id: str, vec: List[float], tags: Optional[List[str]] = None, save: bool = True,
+                     bpm: Optional[float] = None, energy_db: Optional[float] = None) -> None:
+        """写入一首歌的真实音频向量（其余曲目自动对齐同维零向量），可选补标签与节奏 / 能量档案。"""
+        with self.lock:
+            track = self.catalog.get(track_id)
+            if track is None:
+                raise ValueError(f"目录里没有 {track_id}")
+            if bpm is not None:
+                track.bpm = bpm
+            if energy_db is not None:
+                track.energy_db = energy_db
+            vec_list = list(vec)
+            dim = len(vec_list)
+            self.catalog.audio[track_id] = vec_list
+            self.catalog.meta["embedding_provider"] = "clap"
+            # 若此前是 64 维标签哈希，切到 CLAP 512 维时把非真实向量条目统一重置为同维零向量
+            for tid, existing in list(self.engine.audio.vectors.items()):
+                if tid != track_id and len(existing) != dim:
+                    self.engine.audio.set(tid, [0.0] * dim)
+            self.engine.audio.set(track_id, vec_list)
+            self.engine.diversity[track_id] = self.engine.audio.vector(track_id)
+            self.engine.audio.provider, self.engine.audio.degraded, self.engine.audio.reason = "clap", False, ""
+            covered = sum(1 for tid in self.catalog.audio if tid in self.catalog.tracks)
+            weights = dict(self.cfg.get("rec.layer_weights", {}))
+            weights["audio"] = (float(self.cfg.get("rec.real_audio_weight", 0.5))
+                               if covered >= int(self.cfg.get("rec.real_audio_min_coverage", 3)) else 0.0)
+            self.cfg = self.engine.cfg = self.cfg.override("rec.layer_weights", weights)
+            if tags is not None:
+                from .lx.clap_embed import strip_audio_tags
+                kept = strip_audio_tags(track.tags)
+                track.tags = kept + [t for t in tags if t not in kept]
+            self._rebuild_indices()
+            if save and not self.demo:
+                self.runtime_embeddings_path.parent.mkdir(parents=True, exist_ok=True)
+                self.runtime_embeddings_path.write_text(json.dumps(self.catalog.audio, ensure_ascii=False), encoding="utf-8")
+                self.catalog.save(self.runtime_path)
+        self.notify_stream()
+
+    # ---------- 非阻塞后台任务 ----------
+    def start_job(self, name: str, target: Callable[[Callable[[int, int, str], None]], Dict[str, Any]]) -> Dict[str, Any]:
+        """在后台线程运行慢任务（如 discover / enrich），防并发重入，绝不持 self.lock 做网络请求。"""
+        with self._job_lock:
+            existing = self.jobs.get(name)
+            if existing and existing.get("running"):
+                return {"started": False, "message": f"{name} 任务正在后台运行中", "job": dict(existing)}
+            job: Dict[str, Any] = {
+                "name": name, "running": True, "done": 0, "total": 0,
+                "message": "准备中…", "error": None, "result": None,
+                "started_at": time.time(), "finished_at": None,
+            }
+            self.jobs[name] = job
+
+        def on_progress(done: int, total: int, message: str) -> None:
+            with self._job_lock:
+                job.update(done=done, total=total, message=message)
+            self.notify_stream()
+
+        def runner() -> None:
+            try:
+                res = target(on_progress)
+                with self._job_lock:
+                    summary = self._summarize_job(name, res)
+                    job.update(running=False, result=res, message=summary, finished_at=time.time(),
+                               done=job["total"] or 1, total=job["total"] or 1)
+            except Exception as exc:                  # noqa: BLE001
+                with self._job_lock:
+                    job.update(running=False, error=f"{type(exc).__name__}: {exc}", finished_at=time.time())
+                self.last_error = f"{name} 失败：{type(exc).__name__}: {exc}"
+            finally:
+                self.notify_stream()
+
+        threading.Thread(target=runner, daemon=True, name=f"lxrec-job-{name}").start()
+        self.notify_stream()
+        return {"started": True, "job": dict(job)}
+
+    @staticmethod
+    def _summarize_job(name: str, res: Dict[str, Any]) -> str:
+        if name == "discover":
+            return (f"已扩展 {res.get('added_tracks', 0)} 首新歌（发现池共 {res.get('total_discover', 0)} 首，"
+                    f"曲库 {res.get('total_library', 0)} 首）")
+        if name == "enrich":
+            return f"已补全 {res.get('found', 0)}/{res.get('artists', 0)} 位艺人，{res.get('tracks_tagged', 0)} 首歌更新标签"
+        return "完成"
+
+    def enrich_tags(self, offline: bool = False,
+                    on_progress: Optional[Callable[[int, int, str], None]] = None) -> Dict[str, Any]:
+        """用公开元数据（MusicBrainz + Wikidata）给曲库补流派 / 专辑类型 / 年代标签。
+
+        网络请求全程在 self.lock 之外执行，绝不阻塞 HTTP 请求与播放行为采集。
+        """
+        from .lx import enrich as enrich_mod
+
+        with self.lock:
+            snapshot = Catalog({
+                tid: Track(**{k: (list(v) if isinstance(v, list) else v) for k, v in vars(t).items()})
+                for tid, t in self.catalog.tracks.items()
+            })
+            cache_path = self.cfg.path("paths.artist_meta_cache_file")
+
+        if on_progress:
+            on_progress(0, max(1, len({t.artist_name for t in snapshot.tracks.values() if t.artist_name})),
+                        "查询 MusicBrainz / Wikidata 元数据…")
+        cache = enrich_mod.MetaCache(cache_path, offline=offline)
+        stats = enrich_mod.enrich_catalog(snapshot, cache)
+        stats["cache"] = {"hits": cache.hits, "misses": cache.misses}
+
+        with self.lock:
+            for tid, updated in snapshot.tracks.items():
+                live = self.catalog.get(tid)
+                if live is None:
+                    continue
+                live.artist_mbid = updated.artist_mbid
+                live.auto_tags = list(updated.auto_tags)
+                live.tags = list(updated.tags)
+            self._refresh_hashed_features()
+            self._rebuild_indices()
+            if not self.demo:
+                self.catalog.save(self.runtime_path)
+        self.notify_stream()
+        return stats
+
+    def discover_tracks(self, offline: bool = False, max_tracks: Optional[int] = None,
+                        on_progress: Optional[Callable[[int, int, str], None]] = None) -> Dict[str, Any]:
+        """基于用户曲库与偏好艺人，用公开元数据扩展华语「发现新歌」候选池（非阻塞、自动热更索引）。"""
+        from .lx.discover import discover_catalog
+        from .lx.enrich import MetaCache
+
+        with self.lock:
+            snapshot = Catalog({
+                tid: Track(**{k: (list(v) if isinstance(v, list) else v) for k, v in vars(t).items()})
+                for tid, t in self.catalog.tracks.items()
+            })
+            pref_artists = self.processor.pref.top("artist", 15) if self.processor else []
+            cache_path = self.cfg.path("paths.discover_cache_file")
+            dcfg = self.cfg.get("discover", {}) or {}
+
+        cache = MetaCache(cache_path, offline=offline)
+        stats = discover_catalog(
+            snapshot,
+            cache,
+            pref_artists=pref_artists,
+            max_tracks=int(max_tracks or dcfg.get("max_tracks", 500)),
+            per_artist_tracks=int(dcfg.get("per_artist_tracks", 16)),
+            max_related_artists=int(dcfg.get("max_related_artists", 36)),
+            country=str(dcfg.get("itunes_country", "tw")),
+            fallback_countries=tuple(dcfg.get("itunes_fallback_countries", ("hk", "us"))),
+            timeout=float(dcfg.get("timeout_seconds", 10.0)),
+            offline=offline,
+            on_progress=on_progress,
+        )
+
+        with self.lock:
+            for tid, snap_t in snapshot.tracks.items():
+                live = self.catalog.get(tid)
+                if live is None:
+                    self.catalog.add(snap_t)
+                else:
+                    # 仅回填缺失的分类与元数据，不覆盖用户曲库的 lx_entries 与 origin
+                    if not live.genre and snap_t.genre:
+                        live.genre = snap_t.genre
+                    if not live.subgenre and snap_t.subgenre:
+                        live.subgenre = snap_t.subgenre
+                    if not live.album and snap_t.album:
+                        live.album = snap_t.album
+                    if (not live.duration or live.duration == 240) and snap_t.duration and snap_t.duration != 240:
+                        live.duration = snap_t.duration
+                    for tag in snap_t.tags:
+                        if tag not in live.tags:
+                            live.tags.append(tag)
+            self._refresh_hashed_features()
+            self._rebuild_indices()
+            if not self.demo:
+                self.catalog.save(self.runtime_path)
+        self.notify_stream()
+        return stats
+
+    def _refresh_hashed_features(self) -> None:
+        """真实音频向量（CLAP）不动；其它歌的特征向量按新标签重算。"""
+        real = set(self.catalog.audio)
+        if self._is_clap_mode():
+            return                                          # CLAP 模式下没有向量的歌是零向量，不靠标签哈希
+        dim = self._current_audio_dim()
+        for tid, track in self.catalog.tracks.items():
+            if tid not in real:
+                self.engine.audio.set(tid, hash_tags(track.tags or [tid], dim))
+        self.engine.diversity = feature_map(self.catalog, self.engine.audio)
+
+    def _load_list_membership(self) -> Optional[Dict[str, Any]]:
+        if self.store is None:
+            return None
+        try:
+            saved = self.store.load_state("lx_list_membership")
+        except Exception:                                 # noqa: BLE001
+            return None
+        return saved if isinstance(saved, dict) else None
+
+    @staticmethod
+    def _extract_list_membership(rows: Sequence[Dict[str, Any]]) -> Tuple[set, Dict[str, set]]:
+        love_keys = set()
+        playlists: Dict[str, set] = {}
+        for row in rows:
+            name = str(row.get("name") or "")
+            if not name:
+                continue
+            singer = str(row.get("singer") or "")
+            key = normalize_key(name) + "|" + normalize_key(singer)
+            entry = row.get("entry") or {}
+            for lid in entry.get("list_ids") or ():
+                lid_s = str(lid)
+                if lid_s == "love":
+                    love_keys.add(key)
+                elif lid_s not in ("default", "temp", ""):
+                    playlists.setdefault(lid_s, set()).add(key)
+        return love_keys, playlists
+
+    def _recent_explicit_event(self, track_id: str, event_type: str, now: float, window: float = 180.0) -> bool:
+        """避免与 SSE 通道 1 刚记过的同一次红心/取消收藏重复计分。"""
+        for ev in reversed(self.processor.pref.events):
+            ts = float(ev.get("ts") or 0.0)
+            if now - ts > window:
+                break
+            if ev.get("type") == event_type and ev.get("track_id") == track_id:
+                return True
+        return False
+
+    def _init_list_membership_baseline(self) -> None:
+        """首次启动同步监听前静默记录存量收藏/自建歌单基线，不把历史曲库刷成新事件。"""
+        if self._list_membership is not None or self.demo:
+            return
+        lx_db = find_lx_db()
+        if lx_db is None:
+            return
+        try:
+            inc_temp = bool(self.cfg.get("lx.import_include_temp", False))
+            rows, _src = load_rows(lx_db, None, include_temp=inc_temp)
+            love_keys, playlists = self._extract_list_membership(rows)
+            baseline = {
+                "love": sorted(love_keys),
+                "playlists": {lid: sorted(ks) for lid, ks in sorted(playlists.items())},
+                "epochs": {},
+            }
+            with self.lock:
+                self._list_membership = baseline
+                if self.store is not None:
+                    self.store.save_state("lx_list_membership", baseline)
+        except Exception:                                 # noqa: BLE001
+            pass
+
+    def _sync_collection_signals(self, rows: Sequence[Dict[str, Any]], is_full_sync: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+        """通道 2（歌单增量同步）：检测洛雪「我的收藏（love）」与自建歌单的新增条目，生成幂等正向/取消信号。"""
+        love_now, playlists_now = self._extract_list_membership(rows)
+        counts = {"like": 0, "unlike": 0, "playlist_add": 0}
+        now = time.time()
+        new_events: List[Dict[str, Any]] = []
+
+        if self._list_membership is None:
+            # 首次建立基线：仅记录存量，绝不把历史收藏刷成新事件
+            baseline = {
+                "love": sorted(love_now),
+                "playlists": {lid: sorted(ks) for lid, ks in sorted(playlists_now.items())},
+                "epochs": {},
+            }
+            self._list_membership = baseline
+            if self.store is not None:
+                self.store.save_state("lx_list_membership", baseline)
+            return new_events, counts
+
+        prev_love = set(self._list_membership.get("love") or [])
+        prev_playlists = {str(lid): set(ks or []) for lid, ks in (self._list_membership.get("playlists") or {}).items()}
+        epochs = dict(self._list_membership.get("epochs") or {})
+        by_key = {t.key: t for t in self.catalog.tracks.values()}
+        attrib_ttl = float(self.cfg.get("lx.attrib_ttl_days", 7))
+
+        # 1) 新增「我的收藏（love）」
+        for key in sorted(love_now - prev_love):
+            track = by_key.get(key)
+            if track is None:
+                continue
+            if self._recent_explicit_event(track.id, EV_LIKE, now):
+                continue
+            ep = int(epochs.get(f"love:{key}", 0)) + 1
+            epochs[f"love:{key}"] = ep
+            push = self.store.find_push(track.key, attrib_ttl, now) if self.store is not None else None
+            new_events.append({
+                "event_id": f"sync_like:{key}:{ep}",
+                "type": EV_LIKE,
+                "ts": now,
+                "user_id": "default",
+                "track_id": track.id,
+                "play_id": None,
+                "recommend_source": (push or {}).get("recommend_source", "manual"),
+                "strategy_id": (push or {}).get("strategy_id", "lx_love_sync"),
+                "rank_position": (push or {}).get("rank_position"),
+            })
+            counts["like"] += 1
+
+        # 2) 从「我的收藏（love）」移除（仅全量库同步且非空读取时触发，防瞬时读取失败误删）
+        if is_full_sync and rows:
+            for key in sorted(prev_love - love_now):
+                track = by_key.get(key)
+                if track is None:
+                    continue
+                if self._recent_explicit_event(track.id, EV_UNLIKE, now):
+                    continue
+                ep = int(epochs.get(f"unlove:{key}", 0)) + 1
+                epochs[f"unlove:{key}"] = ep
+                new_events.append({
+                    "event_id": f"sync_unlike:{key}:{ep}",
+                    "type": EV_UNLIKE,
+                    "ts": now,
+                    "user_id": "default",
+                    "track_id": track.id,
+                    "play_id": None,
+                    "recommend_source": "manual",
+                    "strategy_id": "lx_love_sync",
+                    "rank_position": None,
+                })
+                counts["unlike"] += 1
+
+        # 3) 新增到自建歌单（排除 default 试听列表、love 与 temp）
+        for lid, ks in sorted(playlists_now.items()):
+            prev_ks = prev_playlists.get(lid, set())
+            for key in sorted(ks - prev_ks):
+                track = by_key.get(key)
+                if track is None:
+                    continue
+                if self._recent_explicit_event(track.id, EV_PLAYLIST_ADD, now):
+                    continue
+                ep = int(epochs.get(f"pl:{lid}:{key}", 0)) + 1
+                epochs[f"pl:{lid}:{key}"] = ep
+                push = self.store.find_push(track.key, attrib_ttl, now) if self.store is not None else None
+                new_events.append({
+                    "event_id": f"sync_pl:{lid}:{key}:{ep}",
+                    "type": EV_PLAYLIST_ADD,
+                    "ts": now,
+                    "user_id": "default",
+                    "track_id": track.id,
+                    "play_id": None,
+                    "recommend_source": (push or {}).get("recommend_source", "manual"),
+                    "strategy_id": (push or {}).get("strategy_id", "lx_playlist_sync"),
+                    "rank_position": (push or {}).get("rank_position"),
+                })
+                counts["playlist_add"] += 1
+
+        # 保存最新基线
+        if is_full_sync and rows:
+            merged_playlists = {lid: sorted(ks) for lid, ks in sorted(playlists_now.items())}
+            merged_love = sorted(love_now)
+        else:
+            merged_love = sorted(prev_love | love_now)
+            merged_playlists = {lid: sorted(prev_playlists.get(lid, set()) | playlists_now.get(lid, set()))
+                                for lid in sorted(set(prev_playlists) | set(playlists_now))}
+        updated = {"love": merged_love, "playlists": merged_playlists, "epochs": epochs}
+        self._list_membership = updated
+        if self.store is not None:
+            self.store.save_state("lx_list_membership", updated)
+        return new_events, counts
+
+    def import_library(self, db: Optional[str] = None, backup: Optional[str] = None,
+                       include_temp: Optional[bool] = None) -> Dict[str, Any]:
+        """导入洛雪曲库（WAL 安全只读快照），补全风格分类、热更新索引并触发增量收藏/歌单反馈。"""
+        from .lx.discover import backfill_catalog_taxonomy
+
+        inc_temp = bool(self.cfg.get("lx.import_include_temp", False)) if include_temp is None else bool(include_temp)
+        rows, source = load_rows(Path(db) if db else None, Path(backup) if backup else None, include_temp=inc_temp)
+        with self.lock:
+            stats = import_library(self.catalog, rows)
+            backfill_catalog_taxonomy(self.catalog)
+            self._rebuild_indices()
+            sync_events, sync_counts = self._sync_collection_signals(rows, is_full_sync=(backup is None))
+            if not self.demo:
+                self.catalog.save(self.runtime_path)
+        if sync_events:
+            self.ingest(sync_events)
+        self.notify_stream()
+        return {**stats, "source": source, "sync_signals": sync_counts}
+
+    def revoke_exclusion(self, track_id: str) -> None:
+        """持久化撤销某首歌的软/硬排除：写入 revoke_exclusion 事件，跨 rebuild() 与重启永久生效。"""
+        tid = str(track_id or "")
+        if not tid:
+            raise ValueError("缺少 track_id")
+        ev = explicit_event(EV_REVOKE_EXCLUSION, tid, time.time(), "default", "manual", "dashboard_revoke", None)
+        self.ingest([ev])
+
+    def ingest(self, events: List[Dict[str, Any]]) -> Dict[str, int]:
+        with self.lock:
+            self._backfill_metadata(events)
+            result = self.processor.ingest(events)
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener(events)
+            except Exception as exc:                  # noqa: BLE001 - 监听器出错不能影响采集
+                self.last_error = f"{type(listener).__name__}: {exc}"
+        return result
+
+    # ---------- 音源健康感知 / 按 ID 精确播放 / 换源重试 ----------
+    def _load_entry_failures(self) -> None:
+        try:
+            saved = self.store.load_state("entry_failures") if self.store is not None else None
+        except Exception:                              # noqa: BLE001
+            saved = None
+        now = time.time()
+        window = float(self.cfg.get("lx.source_retry_minutes", 30)) * 60
+        for key, ts in (saved or {}).items():
+            parts = key.split("|", 2)
+            if len(parts) == 3 and now - float(ts) <= window:
+                self.entry_failures[(parts[0], parts[1], parts[2])] = float(ts)
+
+    def _load_source_health(self) -> None:
+        try:
+            saved = self.store.load_state("source_health") if self.store is not None else None
+        except Exception:                              # noqa: BLE001
+            saved = None
+        if isinstance(saved, dict):
+            self.source_health = {str(k): dict(v) for k, v in saved.items() if isinstance(v, dict)}
+
+    def _save_source_health(self) -> None:
+        if self.store is not None:
+            try:
+                self.store.save_state("source_health", self.source_health)
+            except Exception as exc:                   # noqa: BLE001
+                self.last_error = f"保存音源健康记录出错：{exc}"
+
+    def _note_source_result(self, source: str, ok: bool, title: str = "") -> None:
+        if not source:
+            return
+        now = time.time()
+        with self.lock:
+            rec = self.source_health.setdefault(source, {"ok": 0, "fail": 0, "last_ok_ts": 0.0,
+                                                         "last_error_ts": 0.0, "last_error_title": ""})
+            if ok:
+                rec["ok"] = int(rec.get("ok", 0)) + 1
+                rec["last_ok_ts"] = now
+            else:
+                rec["fail"] = int(rec.get("fail", 0)) + 1
+                rec["last_error_ts"] = now
+                if title:
+                    rec["last_error_title"] = title
+            self._save_source_health()
+
+    def _health_watch(self, events: List[Dict[str, Any]]) -> None:
+        """从真实播放/报错事件更新各音源健康状态。"""
+        for ev in events:
+            tid = str(ev.get("track_id") or "")
+            if not tid:
+                continue
+            pushed = self._exact_pushed.get(tid)
+            src = pushed[1].get("source") if pushed else None
+            if not src:
+                track = self.catalog.get(tid)
+                if track and len(track.playable_entries) == 1:
+                    src = track.playable_entries[0].get("source")
+            if not src:
+                continue
+            etype = ev.get("type")
+            if etype == EV_SOURCE_ERROR or (etype == EV_PLAY_END and ev.get("end_reason") == END_ERROR):
+                track = self.catalog.get(tid)
+                self._note_source_result(str(src), False, track.title if track else tid)
+            elif etype == EV_PLAY_END and (float(ev.get("duration") or 0) > 0) and (float(ev.get("wall") or 0) >= 3.0):
+                self._note_source_result(str(src), True)
+                self._exact_pushed.pop(tid, None)
+
+    def source_health_summary(self, now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+        """返回各音源健康快照：{source: {ok, fail, rate, status(ok/warn/bad/unknown), last_error_title}}。"""
+        now = time.time() if now is None else now
+        out: Dict[str, Dict[str, Any]] = {}
+        with self.lock:
+            sources = list(dict.fromkeys(list(KNOWN_SOURCES) + list(self.source_health.keys())))
+            for src in sources:
+                rec = self.source_health.get(src) or {}
+                ok, fail = int(rec.get("ok", 0)), int(rec.get("fail", 0))
+                total = ok + fail
+                rate = round(ok / total, 3) if total else None
+                recent_err = (now - float(rec.get("last_error_ts") or 0)) <= 7200
+                recent_ok = (now - float(rec.get("last_ok_ts") or 0)) <= 7200
+                if total == 0:
+                    st = "unknown"
+                elif fail >= 3 and (rate is not None and rate < 0.35) and recent_err:
+                    st = "bad"
+                elif fail > 0 and ((rate is not None and rate < 0.7) or (recent_err and not recent_ok)):
+                    st = "warn"
+                else:
+                    st = "ok"
+                out[src] = {
+                    "ok": ok, "fail": fail, "rate": rate, "status": st,
+                    "last_ok_ts": rec.get("last_ok_ts") or None,
+                    "last_error_ts": rec.get("last_error_ts") or None,
+                    "last_error_title": rec.get("last_error_title") or "",
+                }
+        return out
+
+    def _note_entry_failure(self, track_id: str, entry: Dict[str, Any]) -> None:
+        """记一个条目失败了（内存 + 事件库 + 音源健康统计）。"""
+        if not entry or not entry.get("source"):
+            return
+        key = (track_id, str(entry["source"]), str(entry.get("songmid")))
+        with self.lock:
+            self.entry_failures[key] = time.time()
+            if self.store is not None:
+                try:
+                    self.store.save_state("entry_failures", {"|".join(k): ts for k, ts in self.entry_failures.items()})
+                except Exception as exc:               # noqa: BLE001
+                    self.last_error = f"保存失败记录出错：{exc}"
+        track = self.catalog.get(track_id)
+        self._note_source_result(str(entry["source"]), False, track.title if track else track_id)
+
+    def _entry_failed_recently(self, track_id: str, entry: Dict[str, Any], now: float) -> bool:
+        ts = self.entry_failures.get((track_id, str(entry["source"]), str(entry.get("songmid"))))
+        return ts is not None and now - ts <= float(self.cfg.get("lx.source_retry_minutes", 30)) * 60
+
+    def choose_entry(self, track, prefer_source: Optional[str] = None, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """挑一个用来精确播放的条目：指定音源优先；避开刚失败条目，并按各音源健康度排序。"""
+        now = time.time() if now is None else now
+        entries = list(track.playable_entries)
+        if not entries:
+            return None
+        if prefer_source:
+            matched = [e for e in entries if e["source"] == prefer_source]
+            if matched:
+                entries = matched
+        fresh = [e for e in entries if not self._entry_failed_recently(track.id, e, now)]
+        pool = fresh or entries
+        if len(pool) <= 1 or prefer_source:
+            return pool[0]
+        health = self.source_health_summary(now)
+        priority = list(self.cfg.get("discover.source_priority", list(KNOWN_SOURCES)))
+        status_rank = {"ok": 0, "unknown": 1, "warn": 2, "bad": 3}
+
+        def sort_key(entry: Dict[str, Any]) -> Tuple[int, float, int]:
+            src = str(entry.get("source") or "")
+            h = health.get(src) or {}
+            st = status_rank.get(h.get("status", "unknown"), 1)
+            rate = h.get("rate")
+            prio = priority.index(src) if src in priority else len(priority)
+            return (st, -(rate if rate is not None else 0.5), prio)
+
+        pool.sort(key=sort_key)
+        return pool[0]
+
+    def wait_lx_recovery(self, track: Optional[Track], grace_seconds: float,
+                         poll_interval: float = 0.35) -> str:
+        """等待洛雪自行完成内部换源恢复（handleError -> setMusicUrl(isRefresh=true) -> getOtherSource）。
+
+        返回：
+        - "recovered"：同一首歌已恢复 playing（duration > 0），绝不误判失败、绝不切歌；
+        - "paused"：用户暂停或进入空闲噪音；
+        - "failed"：宽限窗结束仍未恢复播放。
+        """
+        if track is None:
+            return "failed"
+        mine = normalize_key(track.title)
+        deadline = time.time() + max(0.0, float(grace_seconds))
+        while True:
+            now = time.time()
+            if self.tracker.active_external_noise(now):
+                return "paused"
+            snap: Dict[str, Any] = {}
+            col = self.collector
+            if col is not None:
+                lock = getattr(col, "lock", None)
+                if lock is not None:
+                    with lock:
+                        snap = dict(getattr(col, "latest", {}) or {})
+                else:
+                    snap = dict(getattr(col, "latest", {}) or {})
+            st = str(snap.get("status") or "")
+            name = normalize_key(str(snap.get("name") or ""))
+            dur = float(snap.get("duration") or 0.0)
+            if name == mine and st == "playing" and dur > 0.0:
+                return "recovered"
+            if name == mine and st == "paused" and dur > 0.0:
+                return "paused"
+            if now >= deadline:
+                return "failed"
+            time.sleep(min(poll_interval, max(0.05, deadline - now)))
+
+    def _retry_watch(self, events: List[Dict[str, Any]]) -> None:
+        """精确推送出去的歌若音源解析失败：先等洛雪自行换源恢复；确认失败后优先同首歌换别的音源，最后再试一次跨源 searchPlay。"""
+        if not self._exact_pushed or not self.cfg.get("lx.source_retry", True):
+            return
+        for ev in events:
+            failed = ev.get("type") == EV_SOURCE_ERROR or (ev.get("type") == EV_PLAY_END and ev.get("end_reason") == END_ERROR)
+            if not failed:
+                continue
+            tid = str(ev.get("track_id") or "")
+            if self.radio.get("on") and tid == self.radio.get("current"):
+                continue                         # 连续播放里的歌由电台自己换源重试
+            if self.autodj.handles_track(tid):
+                continue                         # Auto-DJ 管控的歌由 Auto-DJ 统一走同歌换源阶梯
+            pushed = self._exact_pushed.pop(tid, None)
+            if pushed is None:
+                continue
+            ts, entry, item = pushed
+            if time.time() - ts > float(self.cfg.get("lx.source_retry_window_seconds", 120)):
+                continue
+            grace = float(self.cfg.get("lx.error_recovery_grace_seconds", 6.0))
+            threading.Thread(
+                target=self._retry_later,
+                args=(tid, dict(entry), dict(item), grace),
+                daemon=True,
+                name="lxrec-source-retry",
+            ).start()
+
+    def _retry_later(self, track_id: str, failed_entry: Dict[str, Any], item: Dict[str, Any], grace: float) -> None:
+        track = self.catalog.get(track_id)
+        outcome = self.wait_lx_recovery(track, grace)
+        if outcome != "failed":
+            return                               # 洛雪已自行换源恢复或用户已暂停：不扣分、不打断
+        self._note_entry_failure(track_id, failed_entry)
+        now = time.time()
+        nxt = self.choose_entry(track, now=now) if track is not None else None
+        try:
+            if nxt is not None and not self._entry_failed_recently(track_id, nxt, now):
+                self.retry_stats["retried"] += 1
+                if nxt["source"] != failed_entry.get("source"):
+                    self.retry_stats["switched_source"] += 1
+                self.push([dict(item, track_id=track_id, source=nxt["source"],
+                                strategy_id=f"{item.get('strategy_id', 'push')}+retry")], play_later=False)
+                return
+            # 所有精确音源均已耗尽：对同一首歌再用 searchPlay 跨源检索抢救一次（冷却期内不循环）
+            last_sr = self._search_rescued.get(track_id, 0.0)
+            cooldown = float(self.cfg.get("lx.source_retry_minutes", 30)) * 60
+            if track is not None and now - last_sr > cooldown:
+                self._search_rescued[track_id] = now
+                self.retry_stats["retried"] += 1
+                self.retry_stats["search_rescued"] = self.retry_stats.get("search_rescued", 0) + 1
+                self.push([dict(item, track_id=track_id,
+                                strategy_id=f"{item.get('strategy_id', 'push')}+search_rescue")],
+                          play_later=False, force_search=True)
+        except Exception as exc:                  # noqa: BLE001
+            self.last_error = f"换源重试失败：{type(exc).__name__}: {exc}"
+
+    def _backfill_metadata(self, events: List[Dict[str, Any]]) -> None:
+        """真实模式的曲库“边播边长”：登记时只有歌名和歌手，专辑与时长在播放结束时补上。"""
+        if self.demo:
+            return
+        changed = False
+        for ev in events:
+            if ev.get("type") != EV_PLAY_END:
+                continue
+            track = self.catalog.get(str(ev.get("track_id") or ""))
+            if track is None:
+                continue
+            if not track.album and ev.get("album"):
+                track.album = str(ev["album"])
+                changed = True
+            if not track.duration and float(ev.get("duration") or 0) > 0:
+                track.duration = int(float(ev["duration"]))
+                changed = True
+        if changed:
+            self.catalog.save(self.runtime_path)
+
+    # ---------- 推荐 ----------
+    def _scope_exclude(self, scope: str) -> Tuple[List[str], str]:
+        """按 scope 返回要排除的 track_id 列表及补充说明。"""
+        if scope == "discover":
+            disc_count = sum(1 for t in self.catalog.tracks.values() if t.origin == "discover")
+            if disc_count == 0:
+                return [], "发现候选池为空：请先运行 `./lxrec discover` 或点击“扩展中文发现池”；当前暂回退到全部曲库。"
+            return [tid for tid, t in self.catalog.tracks.items() if t.origin != "discover"], ""
+        if scope == "library":
+            return [tid for tid, t in self.catalog.tracks.items() if t.origin == "discover" and not t.playable_entries], ""
+        return [], ""
+
+    def recommend(self, mode: str, seed_id: Optional[str], n: int, *,
+                  seed_ids: Optional[Sequence[str]] = None, scope: str = "mixed") -> Tuple[List[Dict[str, Any]], str]:
+        if scope not in SCOPES:
+            raise ValueError(f"scope 只能是 {SCOPES}")
+        n = max(1, min(int(n), MAX_N))
+        note = ""
+        with self.lock:
+            scope_excl, scope_note = self._scope_exclude(scope)
+            now = time.time()
+            if mode == "similar":
+                seeds = list(dict.fromkeys([s for s in (seed_ids or []) if s] + ([seed_id] if seed_id else [])))
+                valid = [s for s in seeds if self.catalog.get(s) is not None]
+                if not valid:
+                    raise ValueError(f"目录里没有这首歌：{seed_id or seeds}（先在上方搜索并选择种子歌）")
+                query = self.engine.query_from_tracks(valid)
+                ctx = RecContext.from_pref(self.processor.pref, self.cfg, now)
+                recs = self.engine.similar_multi(valid, n=n, ctx=ctx, now=now, rng=random.Random(), exclude=scope_excl)
+            else:
+                pref = self.processor.pref
+                if not self._has_taste(pref):
+                    # 尚无真实听歌偏好：若在发现池模式且有曲库，先以用户曲库风格画像作冷启动种子，
+                    # 避免机械按字母/目录顺序返回！
+                    if scope == "discover" and not scope_note:
+                        lib_seeds = [t.id for t in self.catalog.tracks.values()
+                                     if t.origin != "discover" and t.tags][:12]
+                        if lib_seeds:
+                            query = self.engine.query_from_tracks(lib_seeds)
+                            ctx = RecContext.from_pref(pref, self.cfg, now)
+                            recs = self.engine.recommend(query, n=n, ctx=ctx, now=now, rng=random.Random(), exclude=scope_excl)
+                            note = "还没有任何播放行为：先按你的洛雪曲库风格推荐发现新歌，听几首后会自动切换为实时个性化。"
+                        else:
+                            recs = self.engine.popularity_only(n, rng=random.Random(), exclude=scope_excl)
+                            query = self.engine.query_from_pref(pref)
+                            note = "还没有任何播放行为：先按热度给出，听几首后会自动切换为个性化。"
+                    else:
+                        recs = self.engine.popularity_only(n, rng=random.Random(), exclude=scope_excl)
+                        query = self.engine.query_from_pref(pref)
+                        note = ("还没有任何播放行为：导入的曲库没有热度数据，先按曲库顺序给出；听几首后会自动切换为个性化。"
+                                if not self.engine.popularity else
+                                "还没有任何播放行为：先按热度给出，听几首后会自动切换为个性化。")
+                else:
+                    recs = self.engine.personalized(pref, n=n, now=now, exclude=scope_excl)
+                    query = self.engine.query_from_pref(pref)
+            rows = self.engine.explain(query, recs)
+            if scope_note:
+                note = f"{scope_note} {note}".strip()
+        if self.cfg.get("rec.record_impressions", True) and rows:
+            self._record_impressions(rows)
+        health = self.source_health_summary()
+        for row in rows:
+            track = self.catalog.get(row["track_id"])
+            row["push_url"] = pusher.search_play_url(row["title"] or "", row["singer"] or "", row["album"] or "",
+                                                     interval=pusher.format_interval(track.duration) if track else "")
+            sources = [e["source"] for e in track.playable_entries] if track else []
+            row["playable_sources"] = sources
+            if sources and all(health.get(s, {}).get("status") == "bad" for s in sources):
+                row["source_warning"] = f"音源 {'/'.join(sources)} 近期异常"
+            else:
+                row["source_warning"] = ""
+        return rows, note
+
+    @staticmethod
+    def _has_taste(pref) -> bool:
+        """偏好里有没有可用的信号（正向或负向的收听 / 显式反馈）。"""
+        return any(sc.get("pos", 0) > 0 or sc.get("neg", 0) > 0 for sc in pref.track_scores.values())
+
+    def _record_impressions(self, rows: List[Dict[str, Any]]) -> None:
+        """每次下发列表都是一次曝光；带来源 / 策略 / 排位，之后这首歌被播放时可以和曝光对上。"""
+        now = time.time()
+        self.ingest([explicit_event(EV_IMPRESSION, row["track_id"], now, "default", row["recommend_source"],
+                                    row["strategy_id"], row["rank"]) for row in rows])
+
+    def push(self, items: List[Dict[str, Any]], dry_run: bool = False, play_later: bool = True,
+             force_search: bool = False) -> List[Dict[str, Any]]:
+        """推送并登记归因：曲库条目立刻播放走按 ID 精确播放（健康源优先），其余（或 force_search=True）走带精确专辑与时长的 searchPlay。"""
+        ttl = (float(self.cfg.get("lx.attrib_ttl_days", 7)) if play_later
+               else float(self.cfg.get("lx.immediate_play_ttl_minutes", 10)) / 1440.0)
+        rows: List[Dict[str, Any]] = []
+        chosen_entries: List[Optional[Dict[str, Any]]] = []
+        for item in items:
+            track = self.catalog.get(str(item.get("track_id") or ""))
+            if track is None:
+                raise ValueError(f"track_id 在目录中找不到：{item.get('track_id')}")
+            row = {"key": track.key, "track_id": track.id, "title": track.title, "singer": track.artist_name,
+                   "album": track.album, "interval": pusher.format_interval(track.duration),
+                   "recommend_source": str(item.get("recommend_source") or "similar"),
+                   "strategy_id": str(item.get("strategy_id") or "manual_push"),
+                   "rank_position": item.get("rank_position"), "ttl_days": ttl, "mode": "search"}
+            entry = None
+            if not play_later and not force_search and track.playable_entries:
+                entry = self.choose_entry(track, item.get("source"))
+                if entry is not None:
+                    row.update(mode="exact", entry_source=entry["source"], entry_songmid=entry.get("songmid"),
+                               url=pusher.play_url(track.title, track.artist_name, entry))
+            rows.append(row)
+            chosen_entries.append(entry)
+        if not dry_run:
+            self.store.record_push(rows)
+            if not play_later:
+                now = time.time()
+                for row, item, entry in zip(rows, items, chosen_entries):
+                    if row["mode"] == "exact" and entry is not None:
+                        self._exact_pushed[row["track_id"]] = (now, entry, dict(item))
+        return pusher.push(rows, limit=int(self.cfg.get("lx.push_limit", 10)), dry_run=dry_run,
+                           play_later=play_later)
+
+    # ---------- 连续播放（推荐电台）----------
+    def radio_start(self, n: int = 10, mode: str = "personalized", seed_id: Optional[str] = None,
+                    seed_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """连续播放 n 首推荐：全部按 ID 精确播放，一首放完（或失败）再推下一首。"""
+        with self.lock:
+            if self.radio["on"]:
+                return dict(self.radio)
+            if mode not in ("personalized", "similar"):
+                raise ValueError("mode 只能是 personalized 或 similar")
+            seeds = list(dict.fromkeys([s for s in (seed_ids or []) if s] + ([seed_id] if seed_id else [])))
+            self.radio = {"on": True, "n": max(1, min(int(n), 50)), "mode": mode,
+                          "seed_id": seeds[0] if seeds else None, "seed_ids": seeds,
+                          "played": 0, "failed": 0, "current": None, "history": [], "note": "启动中"}
+            self._radio_outcome.clear()
+        if self.collector is None:                # 靠采集器才知道一首歌什么时候结束
+            self.set_collecting(True)
+        self._radio_thread = threading.Thread(target=self._radio_loop, daemon=True, name="lxrec-radio")
+        self._radio_thread.start()
+        self.notify_stream()
+        return {k: v for k, v in self.radio.items() if not k.startswith("_")}
+
+    def radio_stop(self, note: str = "已手动停止") -> Dict[str, Any]:
+        with self._radio_cond:
+            self.radio.update(on=False, note=note, current=None)
+            self._radio_cond.notify_all()
+        self.notify_stream()
+        return {k: v for k, v in self.radio.items() if not k.startswith("_")}
+
+    def _radio_pick(self) -> Optional[Tuple[Track, Recommendation]]:
+        """挑下一首：有精确条目、这次电台没放过、不是所有音源都刚失败过。"""
+        history = set(self.radio["history"])
+        skip = [tid for tid, t in self.catalog.tracks.items() if not t.playable_entries] + list(history)
+        with self.lock:
+            seeds = [s for s in (self.radio.get("seed_ids") or ([self.radio["seed_id"]] if self.radio.get("seed_id") else []))
+                     if self.catalog.get(s) is not None]
+            if self.radio["mode"] == "similar" and seeds:
+                ctx = RecContext.from_pref(self.processor.pref, self.cfg, time.time())
+                recs = self.engine.similar_multi(seeds, n=40, ctx=ctx, rng=random.Random(), exclude=skip)
+            elif not self._has_taste(self.processor.pref):
+                recs = self.engine.popularity_only(40, rng=random.Random(), exclude=skip)
+            else:
+                recs = self.engine.personalized(self.processor.pref, n=40, exclude=skip)
+        now = time.time()
+        for rec in recs:
+            track = self.catalog.get(rec.track_id)
+            if track is None or track.id in history or not track.playable_entries:
+                continue
+            if all(self._entry_failed_recently(track.id, e, now) for e in track.playable_entries):
+                continue
+            return track, rec
+        return None
+
+    def _radio_watch(self, events: List[Dict[str, Any]]) -> None:
+        """电台正在等的那首歌：结束 / 失败都记一笔，唤醒电台线程。"""
+        tid = self.radio.get("current")
+        if not self.radio.get("on") or tid is None:
+            return
+        for ev in events:
+            if str(ev.get("track_id") or "") != tid:
+                continue
+            if ev.get("type") == EV_SOURCE_ERROR or (ev.get("type") == EV_PLAY_END and ev.get("end_reason") == END_ERROR):
+                outcome = "failed"
+            elif ev.get("type") == EV_PLAY_END:
+                outcome = "done"
+            else:
+                continue
+            with self._radio_cond:
+                self._radio_outcome[tid] = outcome
+                self.radio["ended_at"] = time.time()
+                self._radio_cond.notify_all()
+
+    def _radio_wait(self, track: Track) -> str:
+        """等这首歌结束（done）/ 失败（failed）/ 被停止（stop）/ 超时（timeout）。用户暂停时不催。
+
+        修复原 1s 轮询 vs 3s 采样竞态：一首歌自然播完切到洛雪列表下一首时，先给 Collector
+        一个确认窗口（sample_seconds + 1.5s）送达 play_end 事件，不再立刻误判成 "replaced" 停机。
+        """
+        pushed_at = time.time()
+        started_seen = False
+        mismatch_since: Optional[float] = None
+        deadline = pushed_at + float(track.duration or 240) + 60
+        mine = normalize_key(track.title)
+        grace = float(self.cfg.get("lx.radio_switch_grace_seconds", 5))
+        confirm_wait = float(self.cfg.get("lx.sample_seconds", 3.0)) + 1.5
+        with self._radio_cond:
+            while True:
+                if not self.radio["on"]:
+                    return "stop"
+                if track.id in self._radio_outcome:
+                    return self._radio_outcome.pop(track.id)
+                state = self.collector.latest if self.collector is not None else {}
+                name = normalize_key(str(state.get("name") or ""))
+                now = time.time()
+                if name == mine and str(state.get("status")) in ("playing", "paused"):
+                    started_seen = True
+                    mismatch_since = None
+                elif name and name != mine:
+                    if not started_seen and grace <= now - pushed_at <= 20:
+                        self._note_entry_failure(track.id, self.radio.get("_entry") or {})
+                        return "failed"
+                    if started_seen and now - pushed_at > 20:
+                        if mismatch_since is None:
+                            mismatch_since = now
+                        elif now - mismatch_since >= confirm_wait:
+                            return "replaced"        # 等完确认窗口仍无 play_end 事件，才按被顶替处理
+                remaining = deadline - now
+                if remaining <= 0:
+                    if str(state.get("status")) == "paused":
+                        deadline = now + 30
+                        continue
+                    return "timeout"
+                self._radio_cond.wait(min(remaining, 0.5))
+
+    def _successor(self, window: float = 2.5) -> Optional[Tuple[str, float]]:
+        """一首放完之后盯着播放器 window 秒：换了几秒后出现的是哪首歌（没换返回 None）。"""
+        state = self.collector.latest if self.collector is not None else {}
+        before = normalize_key(str(state.get("name") or ""))
+        t_end = time.time()
+        while time.time() - t_end < window:
+            state = self.collector.latest if self.collector is not None else {}
+            name = str(state.get("name") or "")
+            if name and normalize_key(name) != before:
+                return name, time.time() - t_end
+            time.sleep(0.2)
+        return None
+
+    def _radio_loop(self) -> None:
+        consecutive_failures = 0
+        while self.radio["on"]:
+            if self.radio["played"] >= self.radio["n"]:
+                self.radio.update(on=False, note=f"已连续播放 {self.radio['played']} 首"
+                                  + (f"（{self.radio['failed']} 首解析失败被跳过）" if self.radio["failed"] else ""))
+                self.notify_stream()
+                return
+            if consecutive_failures >= int(self.cfg.get("lx.radio_max_consecutive_failures", 5)):
+                self.radio.update(on=False, note=f"连续 {consecutive_failures} 首解析失败，已停止：请检查洛雪的音源")
+                self.notify_stream()
+                return
+            pick = self._radio_pick()
+            if pick is None:
+                self.radio.update(on=False, note="没有可精确播放的候选：先同步洛雪曲库，或多听几首歌")
+                self.notify_stream()
+                return
+            track, rec = pick
+            entry = self.choose_entry(track)
+            tried: List[Tuple[str, str]] = []
+            outcome = "failed"
+            while entry is not None and self.radio["on"]:
+                self.radio.update(current=track.id, note=f"正在播放：{track.title}（{entry['source']}）", _entry=entry)
+                self.notify_stream()
+                self._radio_outcome.pop(track.id, None)
+                self.push([{"track_id": track.id, "recommend_source": rec.recommend_source,
+                            "strategy_id": f"radio+{rec.strategy_id}", "rank_position": rec.rank,
+                            "source": entry["source"]}], play_later=False)
+                outcome = self._radio_wait(track)
+                if outcome != "failed":
+                    break
+                tried.append((entry["source"], str(entry.get("songmid"))))
+                self._note_entry_failure(track.id, entry)
+                entry = next((e for e in track.playable_entries if (e["source"], str(e.get("songmid"))) not in tried), None)
+                if entry is not None:
+                    time.sleep(1.5)
+            if not self.radio["on"]:
+                self.notify_stream()
+                return
+            self.radio["history"].append(track.id)
+            self.radio.update(current=None, _entry=None)
+            if outcome == "failed":
+                self.radio["failed"] += 1
+                consecutive_failures += 1
+                self.radio["note"] = f"《{track.title}》各音源都解析失败，已跳过"
+                self.notify_stream()
+                time.sleep(1.0)
+                continue
+            consecutive_failures = 0
+            self.radio["played"] += 1
+            if outcome == "replaced":
+                self.radio.update(on=False,
+                                  note=f"播放器里换成了《{(self.collector.latest or {}).get('name', '')}》，连续播放已暂停")
+                self.notify_stream()
+                return
+            successor = self._successor()
+            if successor is not None and successor[1] > 1.0:
+                self.radio.update(on=False, note=f"你在洛雪里播放了《{successor[0]}》，连续播放已暂停")
+                self.notify_stream()
+                return
+
+    # ---------- 采集与后台监听器 ----------
+    def _on_collector_state(self, snapshot: Dict[str, Any]) -> None:
+        self.notify_stream()
+        self.autodj.on_player_state(snapshot)
+
+    def set_collecting(self, on: bool) -> bool:
+        with self.lock:
+            if on and self.collector is None:
+                self.collector = Collector(self.cfg, self.tracker, self.ingest, self.host, self.port,
+                                           on_state_change=self._on_collector_state)
+                self.collector.start()
+            elif not on and self.collector is not None:
+                col = self.collector
+                self.collector = None
+                col.stop()
+            active = self.collector is not None
+        self.notify_stream()
+        return active
+
+    def start_watchers(self) -> None:
+        """启动内置 macOS 空闲监听、洛雪曲库 WAL 增量同步监听与 Auto-DJ 后台循环（仅真实模式）。"""
+        if self.demo:
+            return
+        if self.cfg.get("lx.idle_watch", True) and self.idle_watcher is None:
+            def on_idle(active: bool, ttl: float) -> None:
+                self.tracker.set_noise("unfocused", active, ttl_seconds=ttl if active else None)
+                self.autodj.wake()
+                self.notify_stream()
+
+            watcher = IdleWatcher(
+                on_idle,
+                threshold_seconds=float(self.cfg.get("lx.idle_threshold_seconds", 600)),
+                interval_seconds=float(self.cfg.get("lx.idle_check_seconds", 30)),
+            )
+            if watcher.start():
+                self.idle_watcher = watcher
+        if self.cfg.get("lx.auto_sync_library", True) and self.sync_watcher is None and find_lx_db() is not None:
+            self._init_list_membership_baseline()
+            sync = LibrarySyncWatcher(
+                on_sync=lambda: self.import_library(),
+                interval_seconds=float(self.cfg.get("lx.auto_sync_interval_seconds", 15)),
+            )
+            sync.start()
+            self.sync_watcher = sync
+        if self.autodj.enabled:
+            self.autodj.start()
+            self.autodj._refresh_preview_only(time.time())
+
+    def stop_watchers(self) -> None:
+        self.autodj.stop()
+        if self.idle_watcher is not None:
+            self.idle_watcher.stop()
+            self.idle_watcher = None
+        if self.sync_watcher is not None:
+            self.sync_watcher.stop()
+            self.sync_watcher = None
+
+    def _now_playing_snapshot(self, lx_reachable: bool) -> Optional[Dict[str, Any]]:
+        raw: Optional[Dict[str, Any]] = None
+        if self.collector is not None and self.collector.latest:
+            with self.collector.lock:
+                raw = dict(self.collector.latest)
+        elif lx_reachable and not self.demo:
+            try:
+                raw = openapi.get_status(self.host, self.port, timeout=1.5)
+            except Exception:                         # noqa: BLE001
+                raw = None
+        if not raw or not raw.get("name"):
+            return None
+        name, singer = str(raw.get("name") or ""), str(raw.get("singer") or "")
+        with self.lock:
+            track = self.catalog.lookup_key(name, singer)
+        return {
+            "status": raw.get("status"),
+            "name": name,
+            "singer": singer,
+            "albumName": raw.get("albumName") or "",
+            "progress": float(raw.get("progress") or 0.0),
+            "duration": float(raw.get("duration") or 0.0),
+            "collect": bool(raw.get("collect")),
+            "mute": bool(raw.get("mute")),
+            "volume": raw.get("volume"),
+            "track_id": track.id if track else None,
+        }
+
+    def preferences(self) -> Dict[str, Any]:
+        with self.lock:
+            pref = self.processor.pref
+            summary = pref.summary()
+            summary["sessions"] = self.processor.sessions()
+            summary["excluded"] = [
+                {"track_id": tid, "name": (self.catalog.get(tid).label if self.catalog.get(tid) else tid),
+                 "skip_count": count, "disliked": tid in pref.exclusion.dislike_ts,
+                 "hard": pref.is_excluded(tid, time.time())}
+                for tid, count in sorted(pref.exclusion.skip_count.items(), key=lambda kv: -kv[1])]
+            shown = {row["track_id"] for row in summary["excluded"]}
+            for tid in pref.exclusion.dislike_ts:
+                if tid not in shown:
+                    track = self.catalog.get(tid)
+                    summary["excluded"].append({"track_id": tid, "name": track.label if track else tid, "skip_count": 0,
+                                                "disliked": True, "hard": pref.is_excluded(tid, time.time())})
+            summary.pop("soft_excluded", None)
+            return summary
+
+    def status(self, probe_lx: bool = True) -> Dict[str, Any]:
+        if probe_lx:
+            ok, message = openapi.probe(self.host, self.port, timeout=2.0)
+        elif self.collector is not None and self.collector.last_read > 0:
+            ok, message = True, "已通过 SSE 连接洛雪开放 API"
+        else:
+            ok, message = openapi.probe(self.host, self.port, timeout=1.5)
+        with self.lock:
+            history = self.processor.pref.events
+            events = len(history)
+            sessions = self.processor.sessions()
+            source_errors = sum(1 for e in history if e.get("type") == EV_SOURCE_ERROR)
+            n_tracks = len(self.catalog)
+            tracks_with_entries = sum(1 for t in self.catalog.tracks.values() if t.playable_entries)
+            discover_tracks = sum(1 for t in self.catalog.tracks.values() if t.origin == "discover")
+            library_tracks = n_tracks - discover_tracks
+            cat_ver = self.catalog_version
+            layers = self.engine.describe()
+        with self._job_lock:
+            jobs = {k: {jk: jv for jk, jv in v.items() if jk != "result"} for k, v in self.jobs.items()}
+        return {
+            "mode": "demo" if self.demo else "real",
+            "n_tracks": n_tracks,
+            "n_events": events,
+            "source_errors": source_errors,
+            "sessions": sessions,
+            "collecting": self.collector is not None,
+            "autodj": self.autodj.status(),
+            "radio": {k: v for k, v in self.radio.items() if not k.startswith("_")},
+            "retry_stats": dict(self.retry_stats),
+            "last_error": self.last_error,
+            "library": {
+                "tracks_with_entries": tracks_with_entries,
+                "library_tracks": library_tracks,
+                "discover_tracks": discover_tracks,
+            },
+            "collector": self.collector.describe() if self.collector is not None else None,
+            "lx_open_api": {"reachable": ok, "message": message},
+            "now_playing": self._now_playing_snapshot(ok),
+            "layers": layers,
+            "cf_note": self.cf_note,
+            "source_health": self.source_health_summary(),
+            "jobs": jobs,
+            "idle_watch": self.idle_watcher is not None,
+            "auto_sync": {
+                "enabled": self.sync_watcher is not None,
+                "sync_count": self.sync_watcher.sync_count if self.sync_watcher else 0,
+                "last_sync_at": self.sync_watcher.last_sync_at if self.sync_watcher else None,
+                "last_error": self.sync_watcher.last_error if self.sync_watcher else None,
+            },
+            "startup_seconds": self.startup_seconds,
+            "catalog_version": cat_ver,
+            "external_noise": sorted(self.tracker.active_external_noise(time.time())),
+        }
+
+
+def make_handler(app: App):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "lxrec/0.3"
+
+        def log_message(self, fmt, *args):           # 精简访问日志
+            pass
+
+        def _send(self, code: int, body: Any, content_type: str = "application/json; charset=utf-8",
+                  download: Optional[str] = None) -> None:
+            if isinstance(body, bytes):
+                raw = body
+            elif isinstance(body, str):
+                raw = body.encode("utf-8")
+            else:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            if download:
+                self.send_header("Content-Disposition", f'attachment; filename="{download}"')
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _body(self) -> Dict[str, Any]:
+            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("请求体必须是 JSON 对象")
+            return data
+
+        def _handle_stream(self) -> None:
+            """SSE 实时推送：状态变更即刻推送，空闲时每 2.5s 心跳/进度刷新。"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            seq = -1
+            try:
+                while True:
+                    payload = json.dumps(app.status(probe_lx=False), ensure_ascii=False)
+                    chunk = f"event: status\ndata: {payload}\n\n".encode("utf-8")
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    with app._stream_cond:
+                        if app._stream_seq == seq:
+                            app._stream_cond.wait(timeout=2.5)
+                        seq = app._stream_seq
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
+        def do_GET(self) -> None:
+            url = urlparse(self.path)
+            query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            try:
+                if url.path in ("/", "/index.html"):
+                    return self._send(200, load_dashboard_html(), "text/html; charset=utf-8")
+                if url.path == "/api/stream":
+                    return self._handle_stream()
+                if url.path == "/api/status":
+                    return self._send(200, app.status())
+                if url.path == "/api/autodj":
+                    return self._send(200, app.autodj.status())
+                if url.path == "/api/catalog":
+                    q = normalize_key(query.get("q", ""))
+                    q_raw = query.get("q", "").strip().lower()
+                    origin = query.get("origin", "").strip()
+                    with app.lock:
+                        tracks = list(app.catalog.tracks.values())
+                    items = []
+                    for t in tracks:
+                        if origin == "library" and t.origin == "discover":
+                            continue
+                        if origin == "discover" and t.origin != "discover":
+                            continue
+                        if q or q_raw:
+                            hit = (
+                                (q and (q in normalize_key(t.title) or q in normalize_key(t.artist_name)))
+                                or (q_raw and (
+                                    q_raw in t.album.lower()
+                                    or q_raw in t.genre.lower()
+                                    or q_raw in t.subgenre.lower()
+                                    or any(q_raw in tag.lower() for tag in t.tags)
+                                ))
+                            )
+                            if not hit:
+                                continue
+                        items.append(t)
+                    limit = max(1, min(int(query.get("limit", 40)), 200))
+                    return self._send(200, {
+                        "total": len(items),
+                        "items": [{
+                            "id": t.id, "title": t.title, "singer": t.artist_name, "album": t.album,
+                            "genre": t.genre, "subgenre": t.subgenre, "origin": t.origin,
+                            "tags": list(t.tags[:8]),
+                            "playable_sources": [e["source"] for e in t.playable_entries],
+                        } for t in items[:limit]],
+                    })
+                if url.path == "/api/recommendations":
+                    mode = query.get("mode", "similar")
+                    if mode not in ("similar", "personalized"):
+                        raise ValueError("mode 只能是 similar 或 personalized")
+                    scope = query.get("scope", "mixed")
+                    raw_seeds = query.get("seed_ids", "")
+                    seed_ids = [s for s in raw_seeds.split(",") if s] if raw_seeds else None
+                    rows, note = app.recommend(mode, query.get("seed_id"), int(query.get("n", 10)),
+                                               seed_ids=seed_ids, scope=scope)
+                    return self._send(200, {
+                        "items": rows, "note": note, "scope": scope,
+                        "degraded": app.engine.audio.reason if app.engine.audio.degraded else "",
+                    })
+                if url.path == "/api/preferences":
+                    return self._send(200, app.preferences())
+                if url.path == "/api/jobs":
+                    with app._job_lock:
+                        return self._send(200, {"jobs": dict(app.jobs)})
+                if url.path == "/api/export":
+                    with app.lock:
+                        app.processor.export()      # 先落盘，保证导出的是当前完整快照
+                        data = app.cfg.path("paths.events_export_file").read_bytes()
+                    return self._send(200, data, "application/x-ndjson; charset=utf-8", "events_export.jsonl")
+                if url.path == "/api/lx-probe":
+                    return self._send(200, dict(zip(("reachable", "message"), openapi.probe(app.host, app.port))))
+                return self._send(404, {"error": f"未知路径 {url.path}"})
+            except ValueError as exc:
+                return self._send(400, {"error": str(exc)})
+            except Exception as exc:
+                return self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                body = self._body()
+                if path == "/api/events":
+                    events = [body] if isinstance(body.get("type"), str) else body.get("events")
+                    if not isinstance(events, list):
+                        raise ValueError("需要 events 列表，或直接提交单个事件对象")
+                    return self._send(200, app.ingest(events))
+                if path == "/api/feedback":
+                    etype = FEEDBACK_TYPES.get(str(body.get("type")))
+                    track_id = str(body.get("track_id") or "")
+                    if etype is None or not app.catalog.get(track_id):
+                        raise ValueError("type 须为 like/unlike/dislike/playlist_add，且 track_id 在目录中")
+                    app.ingest([explicit_event(etype, track_id, time.time(), "default", "manual", "dashboard", None)])
+                    return self._send(200, {"ok": True})
+                if path == "/api/revoke":
+                    app.revoke_exclusion(str(body.get("track_id") or ""))
+                    return self._send(200, {"ok": True})
+                if path == "/api/noise":
+                    kind = str(body.get("kind") or "")
+                    if kind not in NOISE_KINDS:
+                        raise ValueError(f"kind 只能是 {NOISE_KINDS}")
+                    app.tracker.set_noise(kind, bool(body.get("active", True)), body.get("ttl_seconds"))
+                    app.notify_stream()
+                    return self._send(200, {"external_noise": sorted(app.tracker.external_noise)})
+                if path == "/api/collect":
+                    collecting = app.set_collecting(bool(body.get("on", True)))
+                    message = (openapi.probe(app.host, app.port)[1] if collecting
+                               else "采集已停止；当前播放按“用户停止”结算，不计负向。")
+                    return self._send(200, {"collecting": collecting, "message": message})
+                if path == "/api/import":
+                    if app.demo:
+                        raise ValueError("演示模式用的是合成曲库；导入洛雪曲库请在真实模式下执行 `./lxrec import-lx`")
+                    return self._send(200, app.import_library(body.get("db"), body.get("backup"),
+                                                              body.get("include_temp")))
+                if path == "/api/enrich":
+                    offline = bool(body.get("offline", False))
+                    if body.get("async"):
+                        return self._send(200, app.start_job("enrich", lambda cb: app.enrich_tags(offline=offline, on_progress=cb)))
+                    return self._send(200, app.enrich_tags(offline=offline))
+                if path == "/api/discover":
+                    if app.demo:
+                        raise ValueError("演示模式用的是合成曲库；请在真实模式下扩展发现候选池")
+                    offline = bool(body.get("offline", False))
+                    max_tracks = body.get("max_tracks")
+                    if body.get("async"):
+                        return self._send(200, app.start_job(
+                            "discover",
+                            lambda cb: app.discover_tracks(offline=offline, max_tracks=max_tracks, on_progress=cb),
+                        ))
+                    return self._send(200, app.discover_tracks(offline=offline, max_tracks=max_tracks))
+                if path == "/api/autodj":
+                    return self._send(200, app.autodj.configure(
+                        enabled=body.get("enabled") if "enabled" in body else None,
+                        scope=body.get("scope") if "scope" in body else None,
+                        prequeue_seconds=body.get("prequeue_seconds") if "prequeue_seconds" in body else None,
+                        prequeue_ratio=body.get("prequeue_ratio") if "prequeue_ratio" in body else None,
+                        min_played_seconds=body.get("min_played_seconds") if "min_played_seconds" in body else None,
+                        seed_ids=body.get("seed_ids") if "seed_ids" in body else None,
+                    ))
+                if path == "/api/autodj/action":
+                    return self._send(200, app.autodj.action(str(body.get("action") or "")))
+                if path == "/api/radio":
+                    if not body.get("on", True):
+                        return self._send(200, app.radio_stop())
+                    return self._send(200, app.radio_start(
+                        int(body.get("n", 10)),
+                        str(body.get("mode", "personalized")),
+                        body.get("seed_id") or None,
+                        body.get("seed_ids") or None,
+                    ))
+                if path == "/api/push":
+                    items = body.get("items")
+                    if not isinstance(items, list) or not items:
+                        raise ValueError("需要 items 列表：[{track_id, recommend_source, strategy_id, rank_position}]")
+                    return self._send(200, {"results": app.push(items, dry_run=bool(body.get("dry_run", False)),
+                                                               play_later=bool(body.get("play_later", True)))})
+                return self._send(404, {"error": f"未知路径 {path}"})
+            except ValueError as exc:
+                return self._send(400, {"error": str(exc)})
+            except Exception as exc:
+                return self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+    return Handler
+
+
+def serve(cfg: Config, demo: bool = False, collect: Optional[bool] = None) -> None:
+    app = App(cfg, demo)
+    auto_collect = (not demo and bool(cfg.get("server.auto_collect", True))) if collect is None else bool(collect)
+    if auto_collect:
+        started = app.set_collecting(True)
+        _log(f"采集{'已启动' if started else '未启动'}：{openapi.probe(app.host, app.port)[1]}")
+    app.start_watchers()
+    host, port = str(cfg.get("server.host", "127.0.0.1")), int(cfg.get("server.port", 23340))
+    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    _log(f"看板：http://{host}:{port} （模式：{'演示' if demo else '真实'}；"
+         f"曲库 {len(app.catalog)} 首；Auto-DJ={'开(' + app.autodj.scope + ')' if app.autodj.enabled else '关'}；"
+         f"启动 {app.startup_seconds:.2f}s；Ctrl-C 退出）")
+
+    def _handle_term(_signum, _frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_term)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.stop_watchers()
+        if app.collector is not None:
+            app.collector.stop()
+        httpd.server_close()
+        app.store.close()
+        _log("服务已优雅退出")

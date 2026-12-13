@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# 不安装依赖也能用：把 src 加入 PYTHONPATH 后调用 lxrec.cli
+# embed-audio 需要 torch / laion-clap：任意位置出现 embed-audio 且存在 .venv-audio 就用它
+cd "$(dirname "$0")"
+PY=python3
+for arg in "$@"; do
+  if [ "$arg" = "embed-audio" ] && [ -x .venv-audio/bin/python ]; then
+    PY=.venv-audio/bin/python
+    break
+  fi
+done
+PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -u -m lxrec.cli "$@"
