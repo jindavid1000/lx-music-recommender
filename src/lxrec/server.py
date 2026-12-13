@@ -853,7 +853,7 @@ class App:
                 self.retry_stats["search_rescued"] = self.retry_stats.get("search_rescued", 0) + 1
                 self.push([dict(item, track_id=track_id,
                                 strategy_id=f"{item.get('strategy_id', 'push')}+search_rescue")],
-                          play_later=False, force_search=True)
+                          play_later=False, force_search=True, relaxed_search=True)
         except Exception as exc:                  # noqa: BLE001
             self.last_error = f"换源重试失败：{type(exc).__name__}: {exc}"
 
@@ -958,12 +958,28 @@ class App:
             note = f"{scope_note} {note}".strip()
         return rows, note, excl
 
+    @staticmethod
+    def _search_interval_for_track(track: Optional[Track]) -> str:
+        """仅在曲目时长可信且非占位默认（discover 的 240s / <45s 试听片段）时传 interval，避免触发洛雪 <=5s 硬过滤误杀。"""
+        if track is None:
+            return ""
+        dur = int(track.duration or 0)
+        if dur < 45:
+            return ""
+        if track.origin == "discover" and dur == 240:
+            return ""
+        return pusher.format_interval(dur)
+
     def _decorate_rows(self, rows: List[Dict[str, Any]]) -> None:
         health = self.source_health_summary()
         for row in rows:
             track = self.catalog.get(row["track_id"])
-            row["push_url"] = pusher.search_play_url(row["title"] or "", row["singer"] or "", row["album"] or "",
-                                                     interval=pusher.format_interval(track.duration) if track else "")
+            row["push_url"] = pusher.search_play_url(
+                row["title"] or "",
+                row["singer"] or "",
+                row["album"] or "",
+                interval=self._search_interval_for_track(track),
+            )
             sources = [e["source"] for e in track.playable_entries] if track else []
             row["playable_sources"] = sources
             row["source_warning"] = (f"音源 {'/'.join(sources)} 近期异常"
@@ -1023,8 +1039,8 @@ class App:
                                     row["strategy_id"], row["rank"]) for row in rows])
 
     def push(self, items: List[Dict[str, Any]], dry_run: bool = False, play_later: bool = True,
-             force_search: bool = False) -> List[Dict[str, Any]]:
-        """推送并登记归因：曲库条目立刻播放走按 ID 精确播放（健康源优先），其余（或 force_search=True）走带精确专辑与时长的 searchPlay。"""
+             force_search: bool = False, relaxed_search: bool = False) -> List[Dict[str, Any]]:
+        """推送并登记归因：曲库条目立刻播放走按 ID 精确播放（健康源优先），其余（或 force_search=True）走清洗后的 searchPlay。"""
         ttl = (float(self.cfg.get("lx.attrib_ttl_days", 7)) if play_later
                else float(self.cfg.get("lx.immediate_play_ttl_minutes", 10)) / 1440.0)
         rows: List[Dict[str, Any]] = []
@@ -1033,17 +1049,29 @@ class App:
             track = self.catalog.get(str(item.get("track_id") or ""))
             if track is None:
                 raise ValueError(f"track_id 在目录中找不到：{item.get('track_id')}")
+            relaxed = bool(relaxed_search or item.get("relaxed"))
+            interval = "" if relaxed else self._search_interval_for_track(track)
             row = {"key": track.key, "track_id": track.id, "title": track.title, "singer": track.artist_name,
-                   "album": track.album, "interval": pusher.format_interval(track.duration),
+                   "album": "" if relaxed else track.album, "interval": interval,
                    "recommend_source": str(item.get("recommend_source") or "similar"),
                    "strategy_id": str(item.get("strategy_id") or "manual_push"),
-                   "rank_position": item.get("rank_position"), "ttl_days": ttl, "mode": "search"}
+                   "rank_position": item.get("rank_position"), "ttl_days": ttl, "mode": "search",
+                   "relaxed": relaxed}
             entry = None
             if not play_later and not force_search and track.playable_entries:
                 entry = self.choose_entry(track, item.get("source"))
                 if entry is not None:
                     row.update(mode="exact", entry_source=entry["source"], entry_songmid=entry.get("songmid"),
                                url=pusher.play_url(track.title, track.artist_name, entry))
+            if row["mode"] == "search":
+                row["url"] = pusher.search_play_url(
+                    track.title,
+                    track.artist_name,
+                    "" if relaxed else track.album,
+                    interval=interval,
+                    play_later=play_later,
+                    relaxed=relaxed,
+                )
             rows.append(row)
             chosen_entries.append(entry)
         if not dry_run:

@@ -340,6 +340,8 @@ function renderAutoDJ(dj) {
 
   const statBits = [];
   if (dj.queued_count) statBits.push(`已续播 ${dj.queued_count} 首`);
+  if (dj.takeover_count) statBits.push(`自动接管 ${dj.takeover_count} 次`);
+  if (dj.prequeue_miss_count) statBits.push(`预排未命中 ${dj.prequeue_miss_count} 次`);
   if (dj.same_song_rescued_count) statBits.push(`同歌换源 ${dj.same_song_rescued_count} 次`);
   if (dj.recovered_count) statBits.push(`切歌补推 ${dj.recovered_count} 次`);
   statsEl.textContent = statBits.join(" · ");
@@ -358,7 +360,7 @@ function renderAutoDJ(dj) {
   const queueBadge = nxt.prequeued
     ? '<span class="pill ok">✓ 已预排进洛雪</span>'
     : (on
-      ? `<span class="pill accent">⏭ 即将自动续播（剩余 ≤ ${Math.round(Number(dj.prequeue_seconds || 25))}s 静默预排）</span>`
+      ? `<span class="pill accent">⏭ 即将自动续播（剩余 ≤ ${Math.round(Number(dj.prequeue_seconds || 35))}s 静默预排）</span>`
       : '<span class="pill">队列第 1 首（开启后自动续播）</span>');
   const reasons = (nxt.reasons || []).join("；");
   nextEl.innerHTML = `

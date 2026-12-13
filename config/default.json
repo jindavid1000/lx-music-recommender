@@ -181,13 +181,16 @@
     "mode": "personalized",
     "scope": "mixed",
     "queue_size": 12,
-    "prequeue_seconds": 25.0,
+    "prequeue_seconds": 35.0,
     "prequeue_ratio": 0.75,
     "min_played_seconds": 15.0,
     "poll_seconds": 2.0,
     "error_cooldown_minutes": 30.0,
     "max_consecutive_errors": 5,
-    "context_blend_weight": 0.35
+    "context_blend_weight": 0.35,
+    "takeover_cooldown_seconds": 8.0,
+    "max_consecutive_takeovers": 3,
+    "relaxed_takeover_timeout_seconds": 8.0
   },
   "dataset": {
     "seed": 20261205,

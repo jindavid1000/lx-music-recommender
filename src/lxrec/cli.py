@@ -332,7 +332,7 @@ def cmd_autodj(args: argparse.Namespace) -> int:
                 "mode": str(saved.get("mode", acfg.get("mode", "personalized"))),
                 "scope": str(saved.get("scope", acfg.get("scope", "mixed"))),
                 "limit": int(saved.get("limit", acfg.get("queue_size", 12))),
-                "prequeue_seconds": float(saved.get("prequeue_seconds", acfg.get("prequeue_seconds", 25.0))),
+                "prequeue_seconds": float(saved.get("prequeue_seconds", acfg.get("prequeue_seconds", 35.0))),
                 "prequeue_ratio": float(saved.get("prequeue_ratio", acfg.get("prequeue_ratio", 0.75))),
                 "min_played_seconds": float(saved.get("min_played_seconds", acfg.get("min_played_seconds", 15.0))),
                 "seed_ids": list(saved.get("seed_ids") or []),
@@ -368,6 +368,8 @@ def cmd_autodj(args: argparse.Namespace) -> int:
         tag = "已预排待接播" if nxt.get("prequeued") else "待播预告"
         reasons = "；".join(nxt.get("reasons") or [])
         print(f"  下一首（{tag}）：{nxt.get('title')} - {nxt.get('singer')}" + (f"  [{reasons}]" if reasons else ""))
+    if data.get("takeover_count") or data.get("prequeue_miss_count"):
+        print(f"  兜底统计：预排未命中 {data.get('prequeue_miss_count', 0)} 次 · 自动接管 {data.get('takeover_count', 0)} 次")
     if data.get("last_action"):
         print(f"  最近动作：{data.get('last_action')}")
     return 0
