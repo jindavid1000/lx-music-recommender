@@ -191,22 +191,47 @@ button.active { background: var(--accent-soft); color: var(--accent); border-col
 .note.bad { border-left-color: var(--bad); background: var(--bad-soft); }
 .note.ok { border-left-color: var(--ok); background: var(--ok-soft); }
 
-/* Recommendation list */
+/* Recommendation queue list */
+.queue-title-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .rec-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .rec-item {
-  display: grid; grid-template-columns: 28px minmax(0, 1fr) auto;
+  display: grid; grid-template-columns: 38px minmax(0, 1fr) auto;
   gap: 10px; align-items: center;
   padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
   background: var(--card-2);
+  transition: border-color .15s, background .15s;
 }
-@media (max-width: 680px) { .rec-item { grid-template-columns: 24px 1fr; } .rec-ops { grid-column: 1 / -1; } }
-.rec-rank { font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; text-align: center; }
+.rec-item.is-next {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.rec-item.is-prequeued {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+@media (max-width: 680px) { .rec-item { grid-template-columns: 32px 1fr; } .rec-ops { grid-column: 1 / -1; } }
+.rec-rank {
+  font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums;
+  text-align: center; font-size: 13px;
+}
+.rec-rank.next-badge {
+  color: var(--accent); font-size: 11px; letter-spacing: .02em;
+  background: var(--card); border: 1px solid var(--accent); border-radius: 6px; padding: 2px 3px;
+}
+.rec-rank.prequeued-badge {
+  color: var(--ok); font-size: 11px; letter-spacing: .02em;
+  background: var(--card); border: 1px solid var(--ok); border-radius: 6px; padding: 2px 3px;
+}
 .rec-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .rec-title { font-weight: 600; font-size: 14.5px; }
 .rec-singer { color: var(--muted); font-size: 13px; }
 .rec-sub { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; font-size: 12px; color: var(--muted); }
 .rec-reasons { font-size: 12px; color: var(--muted); margin-top: 4px; }
 .rec-ops { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+button.pin-btn { color: var(--accent); border-color: var(--accent); }
+button.pin-btn:hover { background: var(--accent-soft); }
 
 .tag {
   display: inline-block; padding: 1px 6px; border-radius: 5px;

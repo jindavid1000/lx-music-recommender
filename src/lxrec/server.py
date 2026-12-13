@@ -58,6 +58,7 @@ class App:
         self._stream_cond = threading.Condition()
         self._stream_seq = 0
         self.catalog_version = 1
+        self.taste_version = 0
         self.cf_note = ""
         self.runtime_path = cfg.path("paths.data_dir") / "runtime_catalog.json"
         catalog, interactions, cf_alias = self._load_catalog()
@@ -103,6 +104,7 @@ class App:
         self.host = str(cfg.get("lx.openapi_host", "127.0.0.1"))
         self.port = int(cfg.get("lx.openapi_port", 23330))
         self.autodj = AutoDJController(self)
+        self.rec_queue = self.autodj.queue
         self._listeners: List[Callable[[List[Dict[str, Any]]], None]] = [
             self._health_watch, self._retry_watch, self._radio_watch, self.autodj.on_events, self._notify_events
         ]
@@ -240,6 +242,7 @@ class App:
                 self.runtime_embeddings_path.parent.mkdir(parents=True, exist_ok=True)
                 self.runtime_embeddings_path.write_text(json.dumps(self.catalog.audio, ensure_ascii=False), encoding="utf-8")
                 self.catalog.save(self.runtime_path)
+        self.autodj.on_catalog_updated()
         self.notify_stream()
 
     # ---------- 非阻塞后台任务 ----------
@@ -322,6 +325,7 @@ class App:
             self._rebuild_indices()
             if not self.demo:
                 self.catalog.save(self.runtime_path)
+        self.autodj.on_catalog_updated()
         self.notify_stream()
         return stats
 
@@ -377,6 +381,7 @@ class App:
             self._rebuild_indices()
             if not self.demo:
                 self.catalog.save(self.runtime_path)
+        self.autodj.on_catalog_updated()
         self.notify_stream()
         return stats
 
@@ -578,6 +583,7 @@ class App:
                 self.catalog.save(self.runtime_path)
         if sync_events:
             self.ingest(sync_events)
+        self.autodj.on_catalog_updated()
         self.notify_stream()
         return {**stats, "source": source, "sync_signals": sync_counts}
 
@@ -593,6 +599,8 @@ class App:
         with self.lock:
             self._backfill_metadata(events)
             result = self.processor.ingest(events)
+            if result.get("accepted", 0) > 0 and any(ev.get("type") != EV_IMPRESSION for ev in events):
+                self.taste_version += 1
             listeners = list(self._listeners)
         for listener in listeners:
             try:
@@ -870,54 +878,76 @@ class App:
             return [tid for tid, t in self.catalog.tracks.items() if t.origin == "discover" and not t.playable_entries], ""
         return [], ""
 
-    def recommend(self, mode: str, seed_id: Optional[str], n: int, *,
-                  seed_ids: Optional[Sequence[str]] = None, scope: str = "mixed") -> Tuple[List[Dict[str, Any]], str]:
-        if scope not in SCOPES:
-            raise ValueError(f"scope 只能是 {SCOPES}")
-        n = max(1, min(int(n), MAX_N))
-        note = ""
-        with self.lock:
-            scope_excl, scope_note = self._scope_exclude(scope)
-            now = time.time()
-            if mode == "similar":
-                seeds = list(dict.fromkeys([s for s in (seed_ids or []) if s] + ([seed_id] if seed_id else [])))
-                valid = [s for s in seeds if self.catalog.get(s) is not None]
-                if not valid:
-                    raise ValueError(f"目录里没有这首歌：{seed_id or seeds}（先在上方搜索并选择种子歌）")
-                query = self.engine.query_from_tracks(valid)
-                ctx = RecContext.from_pref(self.processor.pref, self.cfg, now)
-                recs = self.engine.similar_multi(valid, n=n, ctx=ctx, now=now, rng=random.Random(), exclude=scope_excl)
+    def _queue_exclusions(self, scope: str) -> List[str]:
+        """统一队列要剔除的 track_id：scope 排除 + 全部音源均已失效/拉黑的歌（队列与 Auto-DJ 共用同一份）。"""
+        scope_excl, _scope_note = self._scope_exclude(scope)
+        now = time.time()
+        health = self.source_health_summary(now)
+        bad: List[str] = []
+        for tid, tr in self.catalog.tracks.items():
+            if tid in scope_excl or not tr.playable_entries:
+                continue
+            if all(self._entry_failed_recently(tid, e, now)
+                   or health.get(str(e.get("source") or ""), {}).get("status") == "bad" for e in tr.playable_entries):
+                bad.append(tid)
+        return scope_excl + bad
+
+    def compute_queue(self, view: Dict[str, Any], extra_exclude: Sequence[str], limit: Optional[int] = None,
+                      rng_seed: int = 0, current_track_id: Optional[str] = None
+                      ) -> Tuple[List[Dict[str, Any]], str, List[str]]:
+        """按统一视图算一批有序候选（RecQueue 的计算回调；须由调用方在 self.lock 下执行）。
+
+        rng_seed 固定时探索位可重现：同一份 view 反复读取不会“变脸”，只有新行为 / 刷新 / 改条件才换一批。
+        """
+        mode = str(view.get("mode") or "personalized")
+        scope = str(view.get("scope") or "mixed")
+        n = max(1, min(int(limit or view.get("limit") or 12), MAX_N))
+        seeds = [s for s in (view.get("seed_ids") or []) if s]
+        valid_seeds = [s for s in seeds if self.catalog.get(s) is not None]
+        if mode == "similar" and not valid_seeds:
+            mode = "personalized"
+        excl = self._queue_exclusions(scope)
+        scope_note = ""
+        if scope == "discover" and not any(t.origin == "discover" for t in self.catalog.tracks.values()):
+            scope_note = "发现候选池为空：请先运行 `./lxrec discover` 或点击“扩展中文发现池”；当前暂回退到全部曲库。"
+        exclude = list(dict.fromkeys(excl + [str(t) for t in extra_exclude if t]))
+        if current_track_id:
+            exclude.append(str(current_track_id))
+        exclude = list(dict.fromkeys(exclude))
+        now = time.time()
+        note = scope_note
+        pref = self.processor.pref
+        ctx = RecContext.from_pref(pref, self.cfg, now)
+        rng = random.Random(rng_seed)
+        if mode == "similar":
+            query = self.engine.query_from_tracks(valid_seeds)
+            recs = self.engine.similar_multi(valid_seeds, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude)
+        elif not self._has_taste(pref):
+            # 尚无真实听歌偏好：发现池模式优先用用户曲库风格画像作冷启动种子；其次承接当前播放曲目；最后热度兜底
+            lib_seeds = [t.id for t in self.catalog.tracks.values() if t.origin != "discover" and t.tags][:12]
+            cur_track = self.catalog.get(current_track_id) if current_track_id else None
+            if scope == "discover" and lib_seeds and not scope_note:
+                query = self.engine.query_from_tracks(lib_seeds)
+                recs = self.engine.recommend(query, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude)
+                note = "还没有任何播放行为：先按你的洛雪曲库风格推荐发现新歌，听几首后会自动切换为实时个性化。"
+            elif cur_track is not None and (cur_track.tags or cur_track.artist_name):
+                query = self.engine.query_from_track(cur_track.id)
+                recs = self.engine.similar(cur_track.id, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude)
+                note = f"还没有任何播放行为：先承接当前播放《{cur_track.title}》推荐，听几首后会自动切换为实时个性化。"
             else:
-                pref = self.processor.pref
-                if not self._has_taste(pref):
-                    # 尚无真实听歌偏好：若在发现池模式且有曲库，先以用户曲库风格画像作冷启动种子，
-                    # 避免机械按字母/目录顺序返回！
-                    if scope == "discover" and not scope_note:
-                        lib_seeds = [t.id for t in self.catalog.tracks.values()
-                                     if t.origin != "discover" and t.tags][:12]
-                        if lib_seeds:
-                            query = self.engine.query_from_tracks(lib_seeds)
-                            ctx = RecContext.from_pref(pref, self.cfg, now)
-                            recs = self.engine.recommend(query, n=n, ctx=ctx, now=now, rng=random.Random(), exclude=scope_excl)
-                            note = "还没有任何播放行为：先按你的洛雪曲库风格推荐发现新歌，听几首后会自动切换为实时个性化。"
-                        else:
-                            recs = self.engine.popularity_only(n, rng=random.Random(), exclude=scope_excl)
-                            query = self.engine.query_from_pref(pref)
-                            note = "还没有任何播放行为：先按热度给出，听几首后会自动切换为个性化。"
-                    else:
-                        recs = self.engine.popularity_only(n, rng=random.Random(), exclude=scope_excl)
-                        query = self.engine.query_from_pref(pref)
-                        note = ("还没有任何播放行为：导入的曲库没有热度数据，先按曲库顺序给出；听几首后会自动切换为个性化。"
-                                if not self.engine.popularity else
-                                "还没有任何播放行为：先按热度给出，听几首后会自动切换为个性化。")
-                else:
-                    recs = self.engine.personalized(pref, n=n, now=now, exclude=scope_excl)
-                    query = self.engine.query_from_pref(pref)
-            rows = self.engine.explain(query, recs)
-            if scope_note:
-                note = f"{scope_note} {note}".strip()
-        if self.cfg.get("rec.record_impressions", True) and rows:
-            self._record_impressions(rows)
+                recs = self.engine.popularity_only(n, ctx=ctx, rng=rng, exclude=exclude, now=now)
+                query = self.engine.query_from_pref(pref)
+                note = ("还没有任何播放行为：导入的曲库没有热度数据，先按曲库顺序给出；听几首后会自动切换为个性化。"
+                        if not self.engine.popularity else "还没有任何播放行为：先按热度给出，听几首后会自动切换为个性化。")
+        else:
+            recs = self.engine.personalized(pref, n=n, now=now, rng=rng, exclude=exclude)
+            query = self.engine.query_from_pref(pref)
+        rows = self.engine.explain(query, recs)
+        if scope_note:
+            note = f"{scope_note} {note}".strip()
+        return rows, note, excl
+
+    def _decorate_rows(self, rows: List[Dict[str, Any]]) -> None:
         health = self.source_health_summary()
         for row in rows:
             track = self.catalog.get(row["track_id"])
@@ -925,10 +955,49 @@ class App:
                                                      interval=pusher.format_interval(track.duration) if track else "")
             sources = [e["source"] for e in track.playable_entries] if track else []
             row["playable_sources"] = sources
-            if sources and all(health.get(s, {}).get("status") == "bad" for s in sources):
-                row["source_warning"] = f"音源 {'/'.join(sources)} 近期异常"
-            else:
-                row["source_warning"] = ""
+            row["source_warning"] = (f"音源 {'/'.join(sources)} 近期异常"
+                                     if sources and all(health.get(s, {}).get("status") == "bad" for s in sources) else "")
+
+    def build_track_row(self, track_id: str, *, reasons: Optional[List[str]] = None) -> Dict[str, Any]:
+        """把任意一首目录歌曲包装成与推荐列表同结构的行（用户「设为下一首」列表外歌曲时用）。"""
+        with self.lock:
+            track = self.catalog.get(track_id)
+            if track is None:
+                raise ValueError(f"目录中找不到曲目：{track_id}")
+            rec = Recommendation(track_id=track.id, score=0.0, rank=1, recommend_source="manual",
+                                 strategy_id="manual_pin", reasons=list(reasons or []))
+            row = rec.to_dict(self.catalog)
+            self._decorate_rows([row])
+            return row
+
+    def recommend(self, mode: str, seed_id: Optional[str], n: int, *,
+                  seed_ids: Optional[Sequence[str]] = None, scope: str = "mixed",
+                  sync_queue: bool = True, refresh: bool = False, persist: bool = True) -> Tuple[List[Dict[str, Any]], str]:
+        """生成或读取推荐列表。默认联动统一推荐队列（与 Auto-DJ 共享单一真相源）；CLI 单次查询可设 sync_queue=False。"""
+        if mode not in ("similar", "personalized"):
+            raise ValueError("mode 只能是 similar 或 personalized")
+        if scope not in SCOPES:
+            raise ValueError(f"scope 只能是 {SCOPES}")
+        n = max(1, min(int(n), MAX_N))
+        seeds = list(dict.fromkeys([s for s in (seed_ids or []) if s] + ([seed_id] if seed_id else [])))
+        if sync_queue:
+            rows, note, _meta = self.autodj.get_queue_view(
+                mode=mode,
+                scope=scope,
+                seed_ids=seeds if mode == "similar" else None,
+                limit=n,
+                refresh=refresh,
+                record_impressions=True,
+                persist=persist,
+            )
+            return rows, note
+        with self.lock:
+            if mode == "similar" and not [s for s in seeds if self.catalog.get(s) is not None]:
+                raise ValueError(f"目录里没有这首歌：{seed_id or seeds}（先在上方搜索并选择种子歌）")
+            rows, note, _ = self.compute_queue({"mode": mode, "scope": scope, "seed_ids": seeds, "limit": n}, (), n)
+            self._decorate_rows(rows)
+        if self.cfg.get("rec.record_impressions", True) and rows:
+            self._record_impressions(rows)
         return rows, note
 
     @staticmethod
@@ -979,17 +1048,18 @@ class App:
     # ---------- 连续播放（推荐电台）----------
     def radio_start(self, n: int = 10, mode: str = "personalized", seed_id: Optional[str] = None,
                     seed_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
-        """连续播放 n 首推荐：全部按 ID 精确播放，一首放完（或失败）再推下一首。"""
+        """连续播放 n 首推荐：曲目来自统一推荐队列（与看板列表 / Auto-DJ 同一份），按 ID 精确播放，
+        一首放完（或失败）再推下一首。mode / seed_ids 会写进统一视图，看板列表同步切换。"""
         with self.lock:
             if self.radio["on"]:
                 return dict(self.radio)
             if mode not in ("personalized", "similar"):
                 raise ValueError("mode 只能是 personalized 或 similar")
             seeds = list(dict.fromkeys([s for s in (seed_ids or []) if s] + ([seed_id] if seed_id else [])))
-            self.radio = {"on": True, "n": max(1, min(int(n), 50)), "mode": mode,
-                          "seed_id": seeds[0] if seeds else None, "seed_ids": seeds,
+            self.radio = {"on": True, "n": max(1, min(int(n), 50)),
                           "played": 0, "failed": 0, "current": None, "history": [], "note": "启动中"}
             self._radio_outcome.clear()
+        self.autodj.set_view(mode=mode, seed_ids=seeds)      # 同一份 view：看板列表与 Auto-DJ 跟着一起切
         if self.collector is None:                # 靠采集器才知道一首歌什么时候结束
             self.set_collecting(True)
         self._radio_thread = threading.Thread(target=self._radio_loop, daemon=True, name="lxrec-radio")
@@ -1005,28 +1075,49 @@ class App:
         return {k: v for k, v in self.radio.items() if not k.startswith("_")}
 
     def _radio_pick(self) -> Optional[Tuple[Track, Recommendation]]:
-        """挑下一首：有精确条目、这次电台没放过、不是所有音源都刚失败过。"""
-        history = set(self.radio["history"])
-        skip = [tid for tid, t in self.catalog.tracks.items() if not t.playable_entries] + list(history)
-        with self.lock:
-            seeds = [s for s in (self.radio.get("seed_ids") or ([self.radio["seed_id"]] if self.radio.get("seed_id") else []))
-                     if self.catalog.get(s) is not None]
-            if self.radio["mode"] == "similar" and seeds:
-                ctx = RecContext.from_pref(self.processor.pref, self.cfg, time.time())
-                recs = self.engine.similar_multi(seeds, n=40, ctx=ctx, rng=random.Random(), exclude=skip)
-            elif not self._has_taste(self.processor.pref):
-                recs = self.engine.popularity_only(40, rng=random.Random(), exclude=skip)
-            else:
-                recs = self.engine.personalized(self.processor.pref, n=40, exclude=skip)
+        """挑下一首：优先直接从统一推荐队列按顺序取可精确播放曲目；若当前视图队列中没有可精确播放条目，
+        复用同一 `compute_queue`（按可播放曲库过滤）补取，绝不另起第三套推荐逻辑。"""
+        history = {str(x) for x in self.radio["history"] if x}
+        if self.radio.get("current"):
+            history.add(str(self.radio["current"]))
         now = time.time()
-        for rec in recs:
-            track = self.catalog.get(rec.track_id)
-            if track is None or track.id in history or not track.playable_entries:
-                continue
-            if all(self._entry_failed_recently(track.id, e, now) for e in track.playable_entries):
-                continue
-            return track, rec
-        return None
+
+        def _pick_from_rows(rows: Sequence[Dict[str, Any]]) -> Optional[Tuple[Track, Recommendation]]:
+            for row in rows:
+                tid = str(row.get("track_id") or "")
+                if not tid or tid in history:
+                    continue
+                with self.lock:
+                    track = self.catalog.get(tid)
+                    if track is None or not track.playable_entries:
+                        continue
+                    if all(self._entry_failed_recently(track.id, e, now) for e in track.playable_entries):
+                        continue
+                    rec = Recommendation(
+                        track_id=track.id,
+                        score=float(row.get("score") or 0.0),
+                        rank=int(row.get("rank") or 1),
+                        recommend_source=str(row.get("recommend_source") or "similar"),
+                        strategy_id=str(row.get("strategy_id") or "fusion"),
+                    )
+                return track, rec
+            return None
+
+        rows, _note, _meta = self.autodj.get_queue_view(record_impressions=False, persist=False)
+        picked = _pick_from_rows(rows)
+        if picked is not None:
+            return picked
+        # 当前队列无可用精确条目（如仅选了 discover 池，或可播放条目不在前 N）时，复用同一 compute_queue 在可播放集内补选
+        with self.lock:
+            non_playable = [tid for tid, t in self.catalog.tracks.items() if not t.playable_entries]
+            view = self.autodj.queue.view()
+            fallback_rows, _note2, _excl = self.compute_queue(
+                {**view, "scope": "library", "limit": 40},
+                list(history) + non_playable,
+                limit=40,
+                rng_seed=self.autodj.queue_version,
+            )
+        return _pick_from_rows(fallback_rows)
 
     def _radio_watch(self, events: List[Dict[str, Any]]) -> None:
         """电台正在等的那首歌：结束 / 失败都记一笔，唤醒电台线程。"""
@@ -1120,6 +1211,7 @@ class App:
                 self.notify_stream()
                 return
             track, rec = pick
+            self.autodj.consume_track(track.id)
             entry = self.choose_entry(track)
             tried: List[Tuple[str, str]] = []
             outcome = "failed"
@@ -1207,9 +1299,9 @@ class App:
             )
             sync.start()
             self.sync_watcher = sync
+        self.autodj.ensure_queue()
         if self.autodj.enabled:
             self.autodj.start()
-            self.autodj._refresh_preview_only(time.time())
 
     def stop_watchers(self) -> None:
         self.autodj.stop()
@@ -1421,16 +1513,46 @@ def make_handler(app: App):
                         } for t in items[:limit]],
                     })
                 if url.path == "/api/recommendations":
-                    mode = query.get("mode", "similar")
-                    if mode not in ("similar", "personalized"):
+                    has_mode = "mode" in query
+                    has_scope = "scope" in query
+                    has_seeds = ("seed_ids" in query) or ("seed_id" in query)
+                    has_n = "n" in query
+                    refresh = str(query.get("refresh", "")).lower() in ("1", "true", "yes")
+                    mode = query.get("mode") if has_mode else None
+                    if mode is not None and mode not in ("similar", "personalized"):
                         raise ValueError("mode 只能是 similar 或 personalized")
-                    scope = query.get("scope", "mixed")
-                    raw_seeds = query.get("seed_ids", "")
-                    seed_ids = [s for s in raw_seeds.split(",") if s] if raw_seeds else None
-                    rows, note = app.recommend(mode, query.get("seed_id"), int(query.get("n", 10)),
-                                               seed_ids=seed_ids, scope=scope)
+                    scope = query.get("scope") if has_scope else None
+                    if scope is not None and scope not in SCOPES:
+                        raise ValueError(f"scope 只能是 {SCOPES}")
+                    seeds: Optional[List[str]] = None
+                    if has_seeds:
+                        raw_seeds = query.get("seed_ids", "")
+                        parsed = [s for s in raw_seeds.split(",") if s] if raw_seeds else []
+                        if query.get("seed_id"):
+                            parsed.append(query["seed_id"])
+                        seeds = list(dict.fromkeys(parsed))
+                    limit = int(query["n"]) if has_n else None
+                    rows, note, meta = app.autodj.get_queue_view(
+                        mode=mode,
+                        scope=scope,
+                        seed_ids=seeds,
+                        limit=limit,
+                        refresh=refresh,
+                        record_impressions=True,
+                        persist=True,
+                    )
                     return self._send(200, {
-                        "items": rows, "note": note, "scope": scope,
+                        "items": rows,
+                        "note": note,
+                        "mode": meta["mode"],
+                        "scope": meta["scope"],
+                        "seed_ids": meta["seed_ids"],
+                        "seed_labels": meta["seed_labels"],
+                        "limit": meta["limit"],
+                        "queue_version": meta["queue_version"],
+                        "next_up_track_id": meta["next_up_track_id"],
+                        "prequeued_track_id": meta["prequeued_track_id"],
+                        "pinned_track_id": meta["pinned_track_id"],
                         "degraded": app.engine.audio.reason if app.engine.audio.degraded else "",
                     })
                 if url.path == "/api/preferences":
@@ -1506,14 +1628,20 @@ def make_handler(app: App):
                 if path == "/api/autodj":
                     return self._send(200, app.autodj.configure(
                         enabled=body.get("enabled") if "enabled" in body else None,
+                        mode=body.get("mode") if "mode" in body else None,
                         scope=body.get("scope") if "scope" in body else None,
+                        limit=body.get("limit") if "limit" in body else None,
                         prequeue_seconds=body.get("prequeue_seconds") if "prequeue_seconds" in body else None,
                         prequeue_ratio=body.get("prequeue_ratio") if "prequeue_ratio" in body else None,
                         min_played_seconds=body.get("min_played_seconds") if "min_played_seconds" in body else None,
                         seed_ids=body.get("seed_ids") if "seed_ids" in body else None,
+                        refresh=bool(body.get("refresh", False)),
                     ))
                 if path == "/api/autodj/action":
-                    return self._send(200, app.autodj.action(str(body.get("action") or "")))
+                    return self._send(200, app.autodj.action(
+                        str(body.get("action") or ""),
+                        track_id=body.get("track_id"),
+                    ))
                 if path == "/api/radio":
                     if not body.get("on", True):
                         return self._send(200, app.radio_stop())
@@ -1527,8 +1655,14 @@ def make_handler(app: App):
                     items = body.get("items")
                     if not isinstance(items, list) or not items:
                         raise ValueError("需要 items 列表：[{track_id, recommend_source, strategy_id, rank_position}]")
-                    return self._send(200, {"results": app.push(items, dry_run=bool(body.get("dry_run", False)),
-                                                               play_later=bool(body.get("play_later", True)))})
+                    dry_run = bool(body.get("dry_run", False))
+                    play_later = bool(body.get("play_later", True))
+                    results = app.push(items, dry_run=dry_run, play_later=play_later)
+                    if not dry_run and not play_later:
+                        for item, res in zip(items, results):
+                            if res.get("opened"):
+                                app.autodj.on_track_played_now(str(item.get("track_id") or ""))
+                    return self._send(200, {"results": results})
                 return self._send(404, {"error": f"未知路径 {path}"})
             except ValueError as exc:
                 return self._send(400, {"error": str(exc)})

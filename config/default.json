@@ -166,7 +166,9 @@
   },
   "autodj": {
     "enabled": false,
+    "mode": "personalized",
     "scope": "mixed",
+    "queue_size": 12,
     "prequeue_seconds": 25.0,
     "prequeue_ratio": 0.75,
     "min_played_seconds": 15.0,

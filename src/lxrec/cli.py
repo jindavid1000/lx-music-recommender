@@ -178,7 +178,7 @@ def cmd_recommend(args: argparse.Namespace) -> int:
         seed = app.catalog.get_or_create(args.seed, args.singer or "").id
     else:
         seed = None
-    rows, note = app.recommend(args.mode, seed, args.n, scope=getattr(args, "scope", "mixed"))
+    rows, note = app.recommend(args.mode, seed, args.n, scope=getattr(args, "scope", "mixed"), sync_queue=False)
     if args.json:
         print(json.dumps({"note": note, "items": rows}, ensure_ascii=False, indent=2))
     else:
@@ -298,6 +298,8 @@ def cmd_autodj(args: argparse.Namespace) -> int:
         payload = {"enabled": True}
         if args.scope:
             payload["scope"] = args.scope
+        if getattr(args, "mode", None):
+            payload["mode"] = args.mode
         if args.prequeue_seconds is not None:
             payload["prequeue_seconds"] = float(args.prequeue_seconds)
     elif action == "off":
@@ -327,7 +329,9 @@ def cmd_autodj(args: argparse.Namespace) -> int:
             saved = store.load_state(STATE_KEY) or {}
             state = {
                 "enabled": bool(saved.get("enabled", acfg.get("enabled", False))),
+                "mode": str(saved.get("mode", acfg.get("mode", "personalized"))),
                 "scope": str(saved.get("scope", acfg.get("scope", "mixed"))),
+                "limit": int(saved.get("limit", acfg.get("queue_size", 12))),
                 "prequeue_seconds": float(saved.get("prequeue_seconds", acfg.get("prequeue_seconds", 25.0))),
                 "prequeue_ratio": float(saved.get("prequeue_ratio", acfg.get("prequeue_ratio", 0.75))),
                 "min_played_seconds": float(saved.get("min_played_seconds", acfg.get("min_played_seconds", 15.0))),
@@ -351,10 +355,13 @@ def cmd_autodj(args: argparse.Namespace) -> int:
         return 0
 
     scope_names = {"discover": "发现新歌", "mixed": "智能混合", "library": "曲库重温"}
+    mode_names = {"personalized": "按偏好推荐", "similar": "种子相似推荐"}
     mode_txt = "在线服务已生效" if online else "离线配置已持久化（启动服务后生效）"
     print(f"Auto-DJ 无感自动续播：{'已开启' if data.get('enabled') else '已关闭'}（{mode_txt}）")
-    print(f"  范围：{scope_names.get(data.get('scope'), data.get('scope'))}  "
-          f"尾声预排：剩余 ≤ {data.get('prequeue_seconds')}s 或进度 ≥ {int(float(data.get('prequeue_ratio', 0.75))*100)}%")
+    print(f"  统一队列：{mode_names.get(data.get('mode'), data.get('mode') or '按偏好推荐')} · "
+          f"{scope_names.get(data.get('scope'), data.get('scope'))}"
+          + (f"（待播 {data.get('queue_size')} 首）" if data.get("queue_size") is not None else "")
+          + f"  尾声预排：剩余 ≤ {data.get('prequeue_seconds')}s 或进度 ≥ {int(float(data.get('prequeue_ratio', 0.75))*100)}%")
     print(f"  当前阶段：{data.get('phase_label') or data.get('phase')}")
     nxt = data.get("next_up")
     if nxt:
@@ -546,6 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("autodj", help="控制无感自动续播（Auto-DJ）开关与状态")
     p.add_argument("action", choices=("on", "off", "status"))
+    p.add_argument("--mode", choices=("personalized", "similar"), help="统一队列推荐模式")
     p.add_argument("--scope", choices=("discover", "mixed", "library"), help="续播候选范围")
     p.add_argument("--prequeue-seconds", type=float, help="剩余多少秒时静默预排下一首（默认 25）")
     p.add_argument("--port", type=int, help="服务端口（默认 23340）")

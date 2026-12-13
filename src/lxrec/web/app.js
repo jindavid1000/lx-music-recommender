@@ -1,14 +1,26 @@
 "use strict";
 
+const SCOPE_LABELS = {
+  discover: "发现新歌",
+  mixed: "智能混合",
+  library: "曲库重温",
+};
+
 const state = {
   mode: "personalized",
-  scope: "discover",
-  seeds: [],          // [{id, title, singer}]
+  scope: "mixed",
+  seeds: [],                // [{id, title, singer}]
+  lastBackendSeedSig: null,
   recs: [],
+  browserItems: [],
   browserOrigin: "all",
   status: null,
   lastEventCount: -1,
   lastCatalogVersion: -1,
+  lastQueueVersion: -1,
+  lastQueueNoteHtml: "",
+  queueSyncing: false,
+  queueSyncPending: false,
   npProgress: 0,
   npDuration: 0,
   npPlaying: false,
@@ -49,62 +61,142 @@ function showNote(msg, level = "") {
   box.innerHTML = `<div class="note ${level}">${esc(msg)}</div>`;
 }
 
-// ---------- Mode / Scope / Seeds ----------
+// ---------- Unified View (Mode / Scope / Seeds) ----------
+function syncViewButtons() {
+  document.getElementById("mode-personalized").classList.toggle("active", state.mode === "personalized");
+  document.getElementById("mode-similar").classList.toggle("active", state.mode === "similar");
+  for (const k of ["discover", "mixed", "library"]) {
+    const el = document.getElementById(`scope-${k}`);
+    if (el) el.classList.toggle("active", state.scope === k);
+  }
+}
+
+function hydrateViewFromAutoDJ(dj) {
+  if (!dj) return;
+  const prevMode = state.mode;
+  if (dj.mode === "personalized" || dj.mode === "similar") {
+    state.mode = dj.mode;
+  }
+  if (dj.scope === "discover" || dj.scope === "mixed" || dj.scope === "library") {
+    state.scope = dj.scope;
+  }
+  let seedsUpdated = false;
+  const backendSeeds = Array.isArray(dj.seed_labels) ? dj.seed_labels : [];
+  const sig = backendSeeds.map((s) => s.id).join(",");
+  if (state.lastBackendSeedSig === null || sig !== state.lastBackendSeedSig) {
+    state.lastBackendSeedSig = sig;
+    if (backendSeeds.length > 0 || state.mode === "similar" || sig === "") {
+      state.seeds = backendSeeds.map((s) => ({ id: s.id, title: s.title, singer: s.singer || "" }));
+      seedsUpdated = true;
+    }
+  }
+  if (seedsUpdated || prevMode !== state.mode) {
+    renderSeeds();
+  }
+  syncViewButtons();
+}
+
+async function applyUnifiedView(patch, noteMsg = "") {
+  try {
+    const dj = await api("POST", "/api/autodj", patch);
+    if (state.status) state.status.autodj = dj;
+    hydrateViewFromAutoDJ(dj);
+    renderAutoDJ(dj);
+    await syncQueueFromServer(true);
+    if (noteMsg) showNote(noteMsg, "ok");
+  } catch (e) {
+    showNote(e.message, "bad");
+  }
+}
+
 function setMode(mode) {
-  state.mode = mode;
-  document.getElementById("mode-personalized").classList.toggle("active", mode === "personalized");
-  document.getElementById("mode-similar").classList.toggle("active", mode === "similar");
-  if (mode === "personalized" || state.seeds.length > 0) loadRecs();
+  if (mode === "similar") {
+    if (!state.seeds.length) {
+      showNote("请先选择至少 1 首种子歌（可点顶部正在播放的“找相似”，或在推荐队列/曲库点“+ 种子”）。", "warn");
+      return;
+    }
+    applyUnifiedView({ mode: "similar", seed_ids: state.seeds.map((s) => s.id) });
+    return;
+  }
+  applyUnifiedView({ mode: "personalized" });
 }
 
 function setScope(scope) {
-  state.scope = scope;
-  for (const k of ["discover", "library", "mixed"]) {
-    document.getElementById(`scope-${k}`).classList.toggle("active", scope === k);
-  }
-  loadRecs();
+  applyUnifiedView({ scope });
 }
 
 function renderSeeds() {
   const bar = document.getElementById("seed-bar");
   if (!state.seeds.length) {
-    bar.innerHTML = '<span class="muted">未选择种子：点上方“+ 设为种子”或在下方曲库点选多首歌曲</span>';
+    bar.innerHTML = '<span class="muted">未选择种子：点上方“找相似 / + 设为种子”或在下方曲库点选多首歌曲</span>';
     return;
   }
-  bar.innerHTML =
-    '<span class="muted">已选种子：</span>' +
-    state.seeds.map((s) =>
-      `<span class="seed-chip">${esc(s.title)} - ${esc(s.singer)} <button onclick="removeSeed('${esc(s.id)}')" title="移除">×</button></span>`
-    ).join("") +
-    ' <button class="sm" onclick="clearSeeds()">清空种子</button>' +
-    ' <button class="sm primary" onclick="setMode(\'similar\')">用这些种子推荐</button>' +
-    ' <button class="sm" onclick="useSeedsForAutoDJ()" title="让自动续播围绕当前选中的种子曲目衔接播放">围绕种子自动续播</button>';
+  const chips = state.seeds.map((s, i) =>
+    `<span class="seed-chip">${esc(s.title)}${s.singer ? ` - ${esc(s.singer)}` : ""} <button onclick="removeSeedAt(${i})" title="移除">×</button></span>`
+  ).join("");
+  if (state.mode === "similar") {
+    bar.innerHTML =
+      '<span class="muted">当前队列种子：</span>' +
+      chips +
+      ' <button class="sm" onclick="clearSeeds()">清空并回归按偏好</button>';
+  } else {
+    bar.innerHTML =
+      '<span class="muted">待应用种子：</span>' +
+      chips +
+      ' <button class="sm primary" onclick="applySeedsToQueue()">用这些种子驱动连播队列</button>' +
+      ' <button class="sm" onclick="clearSeeds()">清空种子</button>';
+  }
+}
+
+function applySeedsToQueue() {
+  if (!state.seeds.length) return;
+  applyUnifiedView(
+    { mode: "similar", seed_ids: state.seeds.map((s) => s.id) },
+    `推荐连播队列与 Auto-DJ 已同步切换为围绕 ${state.seeds.length} 首种子续播。`
+  );
 }
 
 function addSeed(id, title, singer, runNow = false) {
   if (!id) return;
-  if (!state.seeds.some((s) => s.id === id)) {
+  const existed = state.seeds.some((s) => s.id === id);
+  if (!existed) {
     state.seeds.push({ id, title: title || id, singer: singer || "" });
     renderSeeds();
   }
   if (runNow) {
-    state.mode = "similar";
-    document.getElementById("mode-personalized").classList.remove("active");
-    document.getElementById("mode-similar").classList.add("active");
-    loadRecs();
+    applyUnifiedView({ mode: "similar", seed_ids: state.seeds.map((s) => s.id) });
+  } else if (state.mode === "similar" && !existed) {
+    applyUnifiedView({ mode: "similar", seed_ids: state.seeds.map((s) => s.id) });
   }
 }
 
-function removeSeed(id) {
-  state.seeds = state.seeds.filter((s) => s.id !== id);
+function similarFromTrack(id, title, singer) {
+  if (!id) return;
+  state.seeds = [{ id, title: title || id, singer: singer || "" }];
   renderSeeds();
-  if (state.mode === "similar" && state.seeds.length) loadRecs();
+  applyUnifiedView(
+    { mode: "similar", seed_ids: [id] },
+    `已切换推荐连播队列与 Auto-DJ 围绕《${title || id}》找相似续播。`
+  );
+}
+
+function removeSeedAt(idx) {
+  if (idx < 0 || idx >= state.seeds.length) return;
+  state.seeds.splice(idx, 1);
+  renderSeeds();
+  if (state.mode === "similar") {
+    if (state.seeds.length > 0) {
+      applyUnifiedView({ mode: "similar", seed_ids: state.seeds.map((s) => s.id) });
+    } else {
+      applyUnifiedView({ mode: "personalized", seed_ids: [] });
+    }
+  }
 }
 
 function clearSeeds() {
   state.seeds = [];
   renderSeeds();
-  if (state.mode === "similar") setMode("personalized");
+  applyUnifiedView({ mode: "personalized", seed_ids: [] });
 }
 
 // ---------- Now Playing ----------
@@ -179,9 +271,7 @@ setInterval(() => {
 
 function similarFromNowPlaying() {
   if (!state.npTrackId) return;
-  state.seeds = [{ id: state.npTrackId, title: state.npTitle, singer: state.npSinger }];
-  renderSeeds();
-  setMode("similar");
+  similarFromTrack(state.npTrackId, state.npTitle, state.npSinger);
 }
 
 function addNowPlayingSeed() {
@@ -194,21 +284,22 @@ async function feedbackNowPlaying(type) {
   try {
     await api("POST", "/api/feedback", { track_id: state.npTrackId, type });
     showNote(`已标记《${state.npTitle}》为${type === "like" ? "喜欢" : "不喜欢（软排除）"}`, "ok");
-    await loadPrefs();
+    await Promise.all([loadPrefs(), syncQueueFromServer(true)]);
   } catch (e) { showNote(e.message, "bad"); }
 }
 
-// ---------- Auto-DJ & Next-Up Preview ----------
+// ---------- Auto-DJ & Unified Queue Strip ----------
 function renderAutoDJ(dj) {
   if (!dj) return;
   const card = document.getElementById("autodj-card");
   const toggleBtn = document.getElementById("autodj-toggle");
   const toggleTxt = document.getElementById("autodj-toggle-text");
   const phaseEl = document.getElementById("autodj-phase");
-  const seedPill = document.getElementById("autodj-seed-pill");
+  const viewPill = document.getElementById("autodj-view-pill");
   const clearSeedsBtn = document.getElementById("autodj-clear-seeds");
   const statsEl = document.getElementById("autodj-stats");
   const nextEl = document.getElementById("autodj-nextup");
+  const subEl = document.getElementById("queue-subtitle");
 
   const on = Boolean(dj.enabled);
   card.classList.toggle("on", on);
@@ -227,19 +318,24 @@ function renderAutoDJ(dj) {
   phaseEl.className = `pill ${phaseCls}`;
   phaseEl.textContent = dj.phase_label || (on ? "待命中" : "已关闭");
 
+  const scopeLabel = SCOPE_LABELS[dj.scope] || dj.scope || "智能混合";
   const seeds = dj.seed_labels || [];
-  if (seeds.length) {
-    seedPill.style.display = "inline-flex";
-    seedPill.textContent = `种子续播：${seeds.map((s) => s.title).slice(0, 2).join(" / ")}${seeds.length > 2 ? ` 等 ${seeds.length} 首` : ""}`;
+  const inSeedMode = dj.mode === "similar" && seeds.length > 0;
+  if (inSeedMode) {
+    const names = seeds.map((s) => s.title).slice(0, 2).join(" / ") + (seeds.length > 2 ? ` 等${seeds.length}首` : "");
+    viewPill.className = "pill purple";
+    viewPill.textContent = `统一队列：种子相似（${names}）· ${scopeLabel}`;
     clearSeedsBtn.style.display = "inline-block";
   } else {
-    seedPill.style.display = "none";
+    viewPill.className = "pill accent";
+    viewPill.textContent = `统一队列：按偏好 · ${scopeLabel}`;
     clearSeedsBtn.style.display = "none";
   }
 
-  for (const k of ["discover", "mixed", "library"]) {
-    const b = document.getElementById(`dj-scope-${k}`);
-    if (b) b.classList.toggle("active", dj.scope === k);
+  if (subEl) {
+    subEl.textContent = on
+      ? "Auto-DJ 已开启 · 将严格按此列表从第 1 首顺序无感续播（可在任意曲目点“设为下一首”或跳过）"
+      : "开启上方 Auto-DJ 后，将严格按此列表从第 1 首顺序自动续播（所见即所播）";
   }
 
   const statBits = [];
@@ -249,13 +345,8 @@ function renderAutoDJ(dj) {
   statsEl.textContent = statBits.join(" · ");
 
   const nxt = dj.next_up;
-  if (!on && !nxt) {
-    nextEl.innerHTML =
-      '<div class="muted">开启「自动续播 Auto-DJ」后，洛雪当前歌曲播到尾声时将自动静默排入下一首匹配推荐（不打断当前歌、不抢窗口焦点）；你无需手动点播，也可以随时在此换歌或切歌。</div>';
-    return;
-  }
   if (!nxt) {
-    nextEl.innerHTML = `<div class="muted">${esc(dj.last_action || "正在根据你的实时听歌与收藏偏好挑选下一首…")}</div>`;
+    nextEl.innerHTML = `<div class="muted">${esc(dj.last_action || "当前队列暂无候选歌曲，请在下方切换范围或扩展发现池。")}</div>`;
     return;
   }
 
@@ -263,30 +354,32 @@ function renderAutoDJ(dj) {
   const originBadge = isLib
     ? `<span class="tag lib">曲库直推 ${esc(nxt.playable_sources.join("/"))}</span>`
     : '<span class="tag discover">发现新歌</span>';
+  const pinnedBadge = nxt.pinned ? '<span class="pill purple">📌 已置顶</span>' : "";
   const queueBadge = nxt.prequeued
-    ? '<span class="pill ok">✓ 已静默预排，播完自动接播</span>'
+    ? '<span class="pill ok">✓ 已预排进洛雪</span>'
     : (on
-      ? `<span class="pill accent">尾声自动预排（剩余 ≤ ${Math.round(Number(dj.prequeue_seconds || 25))}s）</span>`
-      : '<span class="pill">预览</span>');
+      ? `<span class="pill accent">⏭ 即将自动续播（剩余 ≤ ${Math.round(Number(dj.prequeue_seconds || 25))}s 静默预排）</span>`
+      : '<span class="pill">队列第 1 首（开启后自动续播）</span>');
   const reasons = (nxt.reasons || []).join("；");
   nextEl.innerHTML = `
     <div class="nextup-info">
       <div class="nextup-row">
-        <span class="nextup-label">下一首预告</span>
+        <span class="nextup-label">队列第 1 首</span>
         <span class="nextup-title">${esc(nxt.title)}</span>
         <span class="nextup-singer">— ${esc(nxt.singer)}</span>
         ${originBadge}
+        ${pinnedBadge}
         ${queueBadge}
       </div>
       <div class="nextup-reasons">
-        ${reasons ? `推荐理由：${esc(reasons)}` : "结合你的实时口味与当前曲目挑选"}
+        ${reasons ? `推荐理由：${esc(reasons)}` : "与下方「推荐连播队列」第 1 首完全一致"}
         ${dj.last_action ? ` · <span>${esc(dj.last_action)}</span>` : ""}
       </div>
     </div>
     <div class="nextup-ops">
-      <button class="sm" onclick="autodjAction('reroll')" title="换一首下一首预告">换一首</button>
-      <button class="sm primary" onclick="autodjAction('play_now')" title="立即在洛雪切到这首歌">▶ 立即播放</button>
-      <button class="sm danger" onclick="autodjAction('dislike')" title="标记不想听（软排除）并立刻换一首">✕ 不想听</button>
+      <button class="sm" onclick="autodjAction('reroll')" title="跳过当前队首并顺延到队列下一首">跳过 / 换一首</button>
+      <button class="sm primary" onclick="autodjAction('play_now')" title="立即在洛雪切到这首歌并前进队列">▶ 立即播放</button>
+      <button class="sm danger" onclick="autodjAction('dislike')" title="标记不想听（软排除），移出队列并顺延下一首">✕ 不想听</button>
     </div>
   `;
 }
@@ -295,10 +388,12 @@ async function toggleAutoDJ() {
   const cur = Boolean(state.status && state.status.autodj && state.status.autodj.enabled);
   try {
     const r = await api("POST", "/api/autodj", { enabled: !cur });
+    if (state.status) state.status.autodj = r;
     renderAutoDJ(r);
+    renderRecs();
     showNote(
       r.enabled
-        ? "已开启「无感自动续播 Auto-DJ」：不打断当前曲目，播到尾声时将自动静默预排下一首。"
+        ? "已开启「无感自动续播 Auto-DJ」：将严格按下方「推荐连播队列」顺序在尾声静默预排，不打断当前播放。"
         : "已关闭自动续播 Auto-DJ。",
       r.enabled ? "ok" : ""
     );
@@ -306,68 +401,124 @@ async function toggleAutoDJ() {
   } catch (e) { showNote(e.message, "bad"); }
 }
 
-async function setAutoDJScope(scope) {
+async function autodjAction(action, trackId) {
   try {
-    const r = await api("POST", "/api/autodj", { scope });
-    renderAutoDJ(r);
-    await loadStatus();
-  } catch (e) { showNote(e.message, "bad"); }
-}
-
-async function autodjAction(action) {
-  try {
-    const r = await api("POST", "/api/autodj/action", { action });
+    const payload = trackId ? { action, track_id: trackId } : { action };
+    const r = await api("POST", "/api/autodj/action", payload);
+    if (state.status) state.status.autodj = r;
+    hydrateViewFromAutoDJ(r);
     renderAutoDJ(r);
     if (r.last_action) showNote(r.last_action, "ok");
+    await syncQueueFromServer(true);
     if (action === "dislike") await loadPrefs();
   } catch (e) { showNote(e.message, "bad"); }
 }
 
-async function useSeedsForAutoDJ() {
-  if (!state.seeds.length) return;
+// ---------- Unified Recommendation Queue ----------
+async function syncQueueFromServer(force = false) {
+  if (state.queueSyncing) {
+    state.queueSyncPending = true;
+    return;
+  }
+  state.queueSyncing = true;
   try {
-    const r = await api("POST", "/api/autodj", {
-      enabled: true,
-      seed_ids: state.seeds.map((s) => s.id),
-    });
-    renderAutoDJ(r);
-    showNote(`Auto-DJ 已围绕 ${state.seeds.length} 首种子开启自动续播（随时可一键回归个性化漫游）。`, "ok");
-    await loadStatus();
-  } catch (e) { showNote(e.message, "bad"); }
+    const r = await api("GET", "/api/recommendations");
+    applyQueueResponse(r);
+  } catch (e) {
+    if (force) showNote(e.message, "bad");
+  } finally {
+    state.queueSyncing = false;
+    if (state.queueSyncPending) {
+      state.queueSyncPending = false;
+      syncQueueFromServer(false);
+    }
+  }
 }
 
-// ---------- Recommendations ----------
-async function loadRecs() {
+async function refreshQueue() {
   try {
-    const params = new URLSearchParams({ mode: state.mode, scope: state.scope, n: "12" });
-    if (state.mode === "similar") {
-      if (!state.seeds.length) {
-        showNote("请先选择至少 1 首种子歌（可点顶部正在播放的“找相似”，或在下方曲库点击“+ 种子”）。", "warn");
-        return;
-      }
-      params.set("seed_ids", state.seeds.map((s) => s.id).join(","));
-      params.set("seed_id", state.seeds[0].id);
-    }
-    const r = await api("GET", `/api/recommendations?${params.toString()}`);
-    state.recs = r.items || [];
-    const notes = [];
-    if (r.note) notes.push(`<div class="note">${esc(r.note)}</div>`);
-    if (r.degraded) notes.push(`<div class="note warn">音频层说明：${esc(r.degraded)}</div>`);
-    document.getElementById("note-box").innerHTML = notes.join("");
-    renderRecs();
-    await loadPrefs();
+    const r = await api("GET", "/api/recommendations?refresh=1");
+    applyQueueResponse(r);
+    showNote("已刷新推荐连播队列，上方 Auto-DJ 下一首预告已同步更新。", "ok");
+    await Promise.all([loadStatus(), loadPrefs()]);
   } catch (e) {
     showNote(e.message, "bad");
   }
 }
 
+function applyQueueResponse(r) {
+  state.recs = r.items || [];
+  if (typeof r.queue_version === "number") {
+    state.lastQueueVersion = r.queue_version;
+  }
+  const prevMode = state.mode;
+  if (r.mode === "personalized" || r.mode === "similar") state.mode = r.mode;
+  if (r.scope === "discover" || r.scope === "mixed" || r.scope === "library") state.scope = r.scope;
+  let seedsUpdated = false;
+  if (Array.isArray(r.seed_labels)) {
+    const sig = r.seed_labels.map((s) => s.id).join(",");
+    if (state.lastBackendSeedSig === null || sig !== state.lastBackendSeedSig) {
+      state.lastBackendSeedSig = sig;
+      state.seeds = r.seed_labels.map((s) => ({ id: s.id, title: s.title, singer: s.singer || "" }));
+      seedsUpdated = true;
+    }
+  }
+  if (seedsUpdated || prevMode !== state.mode) renderSeeds();
+  syncViewButtons();
+
+  const notes = [];
+  if (r.note) notes.push(`<div class="note">${esc(r.note)}</div>`);
+  if (r.degraded) notes.push(`<div class="note warn">音频层说明：${esc(r.degraded)}</div>`);
+  const noteHtml = notes.join("");
+  const box = document.getElementById("note-box");
+  if (noteHtml) {
+    box.innerHTML = noteHtml;
+    state.lastQueueNoteHtml = noteHtml;
+  } else if (state.lastQueueNoteHtml && box.innerHTML === state.lastQueueNoteHtml) {
+    box.innerHTML = "";
+    state.lastQueueNoteHtml = "";
+  }
+
+  renderRecs();
+}
+
 function renderRecs() {
   const el = document.getElementById("rec-list");
+  const countPill = document.getElementById("queue-count-pill");
+  if (countPill) countPill.textContent = `${state.recs.length} 首待播`;
+
   if (!state.recs.length) {
     el.innerHTML = '<div class="muted" style="padding:12px 0">当前范围下没有候选：试试点击右侧“扩展中文发现池”或切换至“智能混合”。</div>';
     return;
   }
-  el.innerHTML = state.recs.map((x) => {
+
+  const dj = (state.status && state.status.autodj) || {};
+  const djOn = Boolean(dj.enabled);
+  const nextId = (dj.next_up && dj.next_up.track_id) || (state.recs[0] && state.recs[0].track_id) || "";
+  const preqId = dj.prequeued_track_id || "";
+
+  el.innerHTML = state.recs.map((x, idx) => {
+    const isHead = Boolean(x.is_next_up || (nextId && x.track_id === nextId));
+    const isPrequeued = Boolean(x.prequeued || (isHead && preqId && x.track_id === preqId));
+    const isPinned = Boolean(x.pinned || (dj.pinned_track_id && x.track_id === dj.pinned_track_id));
+
+    const rowCls = isPrequeued ? "rec-item is-prequeued" : (isHead ? "rec-item is-next" : "rec-item");
+    const rankHtml = isPrequeued
+      ? '<div class="rec-rank prequeued-badge" title="已预排进洛雪稍后播放">✓ #1</div>'
+      : (isHead
+        ? '<div class="rec-rank next-badge" title="队列第 1 首（下一首）">NEXT</div>'
+        : `<div class="rec-rank">${x.rank}</div>`);
+
+    let queueBadge = "";
+    if (isPrequeued) {
+      queueBadge = '<span class="pill ok">✓ 已预排进洛雪</span>';
+    } else if (isHead && djOn) {
+      queueBadge = '<span class="pill accent">⏭ 即将自动续播（下一首）</span>';
+    } else if (isHead) {
+      queueBadge = '<span class="pill">队列第 1 首</span>';
+    }
+    const pinnedBadge = isPinned ? '<span class="pill purple">📌 已置顶</span>' : "";
+
     const isLib = x.playable_sources && x.playable_sources.length > 0;
     const originBadge = isLib
       ? `<span class="tag lib" title="曲库内条目，按 ID 精确播放">曲库直推 ${esc(x.playable_sources.join("/"))}</span>`
@@ -376,17 +527,39 @@ function renderRecs() {
       ? `<span class="tag neutral">${esc(x.subgenre || x.genre)}</span>` : "";
     const srcWarn = x.source_warning ? `<span class="tag warn">${esc(x.source_warning)}</span>` : "";
     const parts = Object.entries(x.parts || {})
-      .filter(([k, v]) => v > 0.001)
+      .filter(([, v]) => v > 0.001)
       .map(([k, v]) => `${k}:${v.toFixed(2)}`)
       .join(" · ");
     const reasons = (x.reasons || []).join("；");
+
+    const opsHtml = isHead
+      ? `
+          <button class="sm primary" onclick="autodjAction('play_now')" title="立即在洛雪播放并顺延队列">▶</button>
+          <button class="sm" onclick="skipRecAt(${idx})" title="跳过当前队首，顺延到下一首">跳过</button>
+          <button class="sm" onclick="similarRecAt(${idx})" title="以这首歌为种子生成相似连播队列">找相似</button>
+          <button class="sm" onclick="fbRecAt(${idx},'like')" title="喜欢">♥</button>
+          <button class="sm danger" onclick="dislikeRecAt(${idx})" title="不喜欢（软排除，移出队列并顺延）">✕</button>
+          <button class="sm" onclick="seedRecAt(${idx})" title="加入多种子">+ 种子</button>
+        `
+      : `
+          <button class="sm pin-btn" onclick="pinRecAt(${idx})" title="置顶为 Auto-DJ 的下一首">设为下一首</button>
+          <button class="sm primary" onclick="playRecAt(${idx})" title="立即在洛雪播放">▶</button>
+          <button class="sm" onclick="pushOneAt(${idx})" title="手动加入洛雪稍后播放队列">+ 稍后</button>
+          <button class="sm" onclick="similarRecAt(${idx})" title="以这首歌为种子生成相似连播队列">找相似</button>
+          <button class="sm" onclick="fbRecAt(${idx},'like')" title="喜欢">♥</button>
+          <button class="sm danger" onclick="dislikeRecAt(${idx})" title="不喜欢（软排除，立即移出队列并顺延）">✕</button>
+          <button class="sm" onclick="seedRecAt(${idx})" title="加入多种子">+ 种子</button>
+        `;
+
     return `
-      <div class="rec-item">
-        <div class="rec-rank">${x.rank}</div>
+      <div class="${rowCls}">
+        ${rankHtml}
         <div style="min-width:0">
           <div class="rec-title-row">
             <span class="rec-title">${esc(x.title)}</span>
             <span class="rec-singer">${esc(x.singer)}</span>
+            ${queueBadge}
+            ${pinnedBadge}
             ${originBadge}
             ${genreBadge}
             ${srcWarn}
@@ -399,36 +572,48 @@ function renderRecs() {
           </div>
           ${reasons ? `<div class="rec-reasons">${esc(reasons)}</div>` : ""}
         </div>
-        <div class="rec-ops">
-          <button class="sm primary" onclick="playNow(${x.rank})" title="立即在洛雪播放">▶</button>
-          <button class="sm" onclick="pushOne(${x.rank})" title="加入稍后播放队列">+ 稍后</button>
-          <button class="sm" onclick="fb(${x.rank},'like')" title="喜欢">♥</button>
-          <button class="sm danger" onclick="fb(${x.rank},'dislike')" title="不喜欢（软排除）">✕</button>
-          <button class="sm" onclick="seedFromRec(${x.rank})" title="加入种子">+ 种子</button>
-        </div>
+        <div class="rec-ops">${opsHtml}</div>
       </div>`;
   }).join("");
 }
 
-const recByRank = (rank) => state.recs.find((i) => i.rank === rank);
+function pinRecAt(idx) {
+  const x = state.recs[idx];
+  if (x) autodjAction("pin_next", x.track_id);
+}
 
-function seedFromRec(rank) {
-  const x = recByRank(rank);
+function skipRecAt(idx) {
+  const x = state.recs[idx];
+  if (x) autodjAction("reroll", x.track_id);
+}
+
+function dislikeRecAt(idx) {
+  const x = state.recs[idx];
+  if (x) autodjAction("dislike", x.track_id);
+}
+
+function similarRecAt(idx) {
+  const x = state.recs[idx];
+  if (x) similarFromTrack(x.track_id, x.title, x.singer);
+}
+
+function seedRecAt(idx) {
+  const x = state.recs[idx];
   if (x) addSeed(x.track_id, x.title, x.singer, false);
 }
 
-async function fb(rank, type) {
-  const x = recByRank(rank);
+async function fbRecAt(idx, type) {
+  const x = state.recs[idx];
   if (!x) return;
   try {
     await api("POST", "/api/feedback", { track_id: x.track_id, type });
     showNote(`已反馈《${x.title}》：${type === "like" ? "喜欢" : "不喜欢（软排除）"}`, "ok");
-    await loadPrefs();
+    await Promise.all([loadPrefs(), syncQueueFromServer(true)]);
   } catch (e) { showNote(e.message, "bad"); }
 }
 
-async function playNow(rank) {
-  const x = recByRank(rank);
+async function playRecAt(idx) {
+  const x = state.recs[idx];
   if (!x) return;
   try {
     const r = await api("POST", "/api/push", {
@@ -437,11 +622,12 @@ async function playNow(rank) {
     });
     const y = (r.results || [])[0] || {};
     showNote(y.opened ? `已发送到洛雪立即播放：《${x.title} - ${x.singer}》` : `发送失败：${y.error || "未知错误"}`, y.opened ? "ok" : "bad");
+    if (y.opened) await syncQueueFromServer(false);
   } catch (e) { showNote(e.message, "bad"); }
 }
 
-async function pushOne(rank) {
-  const x = recByRank(rank);
+async function pushOneAt(idx) {
+  const x = state.recs[idx];
   if (!x) return;
   try {
     const r = await api("POST", "/api/push", {
@@ -504,6 +690,7 @@ async function browseCatalog() {
   try {
     const r = await api("GET", `/api/catalog?${params.toString()}`);
     const items = r.items || [];
+    state.browserItems = items;
     document.getElementById("browser-summary").textContent =
       `共匹配 ${r.total ?? items.length} 首（显示前 ${items.length} 首）`;
     const box = document.getElementById("browser-list");
@@ -511,7 +698,7 @@ async function browseCatalog() {
       box.innerHTML = '<div class="muted" style="padding:12px">没有匹配的歌曲</div>';
       return;
     }
-    box.innerHTML = items.map((t) => {
+    box.innerHTML = items.map((t, idx) => {
       const badge = t.playable_sources && t.playable_sources.length
         ? `<span class="tag lib">${esc(t.playable_sources.join("/"))}</span>`
         : '<span class="tag discover">发现</span>';
@@ -523,14 +710,30 @@ async function browseCatalog() {
             ${t.subgenre ? `<span class="tag neutral">${esc(t.subgenre)}</span>` : ""}
           </div>
           <div style="display:flex;gap:4px;flex-shrink:0">
-            <button class="sm" onclick='addSeed(${JSON.stringify(t.id)},${JSON.stringify(t.title)},${JSON.stringify(t.singer)},false)'>+ 种子</button>
-            <button class="sm primary" onclick='addSeed(${JSON.stringify(t.id)},${JSON.stringify(t.title)},${JSON.stringify(t.singer)},true)'>找相似</button>
+            <button class="sm pin-btn" onclick="pinCatalogAt(${idx})" title="直接置顶为 Auto-DJ 下一首">设为下一首</button>
+            <button class="sm" onclick="seedCatalogAt(${idx}, false)">+ 种子</button>
+            <button class="sm primary" onclick="seedCatalogAt(${idx}, true)">找相似</button>
           </div>
         </div>`;
     }).join("");
   } catch (e) {
     document.getElementById("browser-summary").textContent = e.message;
   }
+}
+
+function seedCatalogAt(idx, runNow) {
+  const t = state.browserItems[idx];
+  if (!t) return;
+  if (runNow) {
+    similarFromTrack(t.id, t.title, t.singer);
+  } else {
+    addSeed(t.id, t.title, t.singer, false);
+  }
+}
+
+function pinCatalogAt(idx) {
+  const t = state.browserItems[idx];
+  if (t) autodjAction("pin_next", t.id);
 }
 
 // ---------- Preferences & Exclusions ----------
@@ -588,7 +791,7 @@ async function loadPrefs() {
       <div style="margin:4px 0 10px">${(p.top_tags || []).slice(0, 10).map(([k]) => `<span class="tag">${esc(k)}</span>`).join(" ") || '<span class="muted">暂无</span>'}</div>
       <b>已生效的行为反馈</b>
       ${sigHtml}
-      <div class="muted" style="margin-top:6px">每次完播、半听、快切、回听、红心收藏与新增歌单都会实时更新口味权重与 Auto-DJ 下一首。</div>
+      <div class="muted" style="margin-top:6px">每次完播、半听、快切、回听、红心收藏与新增歌单都会实时更新口味权重与统一推荐队列。</div>
     `;
 
     document.getElementById("excl-count").textContent = `${excl.length} 首`;
@@ -610,12 +813,13 @@ async function revokeTrack(trackId) {
   try {
     await api("POST", "/api/revoke", { track_id: trackId });
     showNote("已撤销排除并持久化写入本地事件库。", "ok");
-    await loadPrefs();
+    await Promise.all([loadPrefs(), syncQueueFromServer(false)]);
   } catch (e) { showNote(e.message, "bad"); }
 }
 
 // ---------- Status / Health / Jobs ----------
 function applyStatus(s) {
+  const prevDj = state.status && state.status.autodj;
   state.status = s;
   const modePill = document.getElementById("mode-pill");
   modePill.className = `pill ${s.mode === "demo" ? "warn" : "accent"}`;
@@ -644,7 +848,21 @@ function applyStatus(s) {
 
   // Now playing & Auto-DJ
   if (s.now_playing !== undefined) renderNowPlaying(s.now_playing);
-  if (s.autodj) renderAutoDJ(s.autodj);
+  if (s.autodj) {
+    hydrateViewFromAutoDJ(s.autodj);
+    renderAutoDJ(s.autodj);
+
+    // 当队列版本变化（消费队首、预排状态变化、置顶、跳过、新听歌行为触发更新）时自动平滑同步底部列表
+    const qVer = typeof s.autodj.queue_version === "number" ? s.autodj.queue_version : -1;
+    if (state.lastQueueVersion !== -1 && qVer !== -1 && qVer !== state.lastQueueVersion) {
+      syncQueueFromServer(false);
+    } else if (
+      prevDj &&
+      (prevDj.enabled !== s.autodj.enabled || prevDj.prequeued_track_id !== s.autodj.prequeued_track_id)
+    ) {
+      renderRecs();
+    }
+  }
 
   // Source health
   renderSourceHealth(s.source_health || {}, s.retry_stats || {});
@@ -735,8 +953,7 @@ async function syncLibrary() {
     const r = await api("POST", "/api/import", {});
     const src = Object.entries(r.sources || {}).map(([k, v]) => `${k} ${v}`).join("、");
     showNote(`已同步洛雪曲库：${r.tracks} 首、${r.playable} 条可精确播放（${src || "无"}）。`, "ok");
-    await loadStatus();
-    await browseCatalog();
+    await Promise.all([loadStatus(), browseCatalog(), syncQueueFromServer(false)]);
   } catch (e) { showNote(e.message, "bad"); }
 }
 
@@ -809,12 +1026,6 @@ document.getElementById("q").addEventListener("keydown", (e) => { if (e.key === 
 (async () => {
   renderSeeds();
   await loadStatus();
-  if (state.status && state.status.library && state.status.library.discover_tracks === 0) {
-    state.scope = "mixed";
-    for (const k of ["discover", "library", "mixed"]) {
-      document.getElementById(`scope-${k}`).classList.toggle("active", state.scope === k);
-    }
-  }
-  await Promise.all([loadPrefs(), browseCatalog(), loadRecs()]);
+  await Promise.all([loadPrefs(), browseCatalog(), syncQueueFromServer(true)]);
   connectStream();
 })();

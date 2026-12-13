@@ -43,63 +43,65 @@
     </div>
   </section>
 
-  <!-- 无感自动续播（Auto-DJ）与下一首预告 -->
+  <!-- 无感自动续播（Auto-DJ）状态条：与下方「推荐连播队列」共享同一份队首 -->
   <section class="card autodj-card" id="autodj-card">
     <div class="autodj-head">
       <div class="autodj-title-group">
-        <button id="autodj-toggle" class="autodj-toggle" onclick="toggleAutoDJ()" title="开启后无需手动点歌，当前曲目播到尾声时自动静默排入下一首匹配推荐">
+        <button id="autodj-toggle" class="autodj-toggle" onclick="toggleAutoDJ()" title="开启后严格按下方「推荐连播队列」顺序自动续播，当前歌曲播到尾声时静默预排第 1 首">
           <span class="dot"></span>
           <span id="autodj-toggle-text">自动续播 Auto-DJ：关闭</span>
         </button>
         <span id="autodj-phase" class="pill">已关闭</span>
-        <span id="autodj-seed-pill" class="pill purple" style="display:none"></span>
-        <button id="autodj-clear-seeds" class="sm" style="display:none" onclick="autodjAction('clear_seeds')">回归个性化漫游</button>
+        <span id="autodj-view-pill" class="pill accent">按偏好 · 智能混合</span>
+        <button id="autodj-clear-seeds" class="sm" style="display:none" onclick="autodjAction('clear_seeds')">回归按偏好</button>
       </div>
       <div class="autodj-controls">
-        <span class="muted">续播范围</span>
-        <div class="seg" role="tablist" aria-label="自动续播范围">
-          <button id="dj-scope-discover" onclick="setAutoDJScope('discover')">发现新歌</button>
-          <button id="dj-scope-mixed" class="active" onclick="setAutoDJScope('mixed')">智能混合</button>
-          <button id="dj-scope-library" onclick="setAutoDJScope('library')">曲库重温</button>
-        </div>
         <span id="autodj-stats" class="muted num"></span>
       </div>
     </div>
     <div id="autodj-nextup" class="nextup-strip">
-      <div class="muted">开启「自动续播 Auto-DJ」后，这里会预告即将自动接播的下一首歌曲与推荐理由；你无需点击即可自动连播，也可一键换歌或立即播放。</div>
+      <div class="muted">正在同步下方「推荐连播队列」第 1 首…</div>
     </div>
   </section>
 
   <div class="grid">
-    <!-- 左列：推荐工作台 + 曲库浏览 -->
+    <!-- 左列：统一推荐连播队列 + 曲库浏览 -->
     <div>
-      <section class="card">
+      <section class="card" id="queue-card">
+        <div class="card-head">
+          <div class="queue-title-group">
+            <h2>推荐连播队列</h2>
+            <span id="queue-count-pill" class="pill">0 首</span>
+          </div>
+          <span id="queue-subtitle" class="muted">开启上方 Auto-DJ 后，将严格按此列表从第 1 首顺序自动续播</span>
+        </div>
+
         <div class="toolbar">
-          <div class="seg" role="tablist" aria-label="推荐模式">
+          <div class="seg" role="tablist" aria-label="推荐模式（联动自动续播）">
             <button id="mode-personalized" class="active" onclick="setMode('personalized')">按偏好推荐</button>
             <button id="mode-similar" onclick="setMode('similar')">种子相似推荐</button>
           </div>
-          <div class="seg" role="tablist" aria-label="候选范围">
-            <button id="scope-discover" class="active" onclick="setScope('discover')">发现新歌</button>
+          <div class="seg" role="tablist" aria-label="候选范围（联动自动续播）">
+            <button id="scope-discover" onclick="setScope('discover')">发现新歌</button>
+            <button id="scope-mixed" class="active" onclick="setScope('mixed')">智能混合</button>
             <button id="scope-library" onclick="setScope('library')">曲库重温</button>
-            <button id="scope-mixed" onclick="setScope('mixed')">智能混合</button>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="primary sm" onclick="loadRecs()">刷新推荐</button>
-            <button class="sm" onclick="pushAll()" title="把整份列表送进洛雪“稍后播放”（不打断当前播放）">推送整份列表</button>
-            <button id="radio-btn" class="sm" onclick="toggleRadio()" title="连续按 ID 播放曲库推荐，失败自动换源跳过">▶ 连续播放</button>
+            <button class="primary sm" onclick="refreshQueue()" title="按当前条件换一批新推荐（已预排进洛雪的队首保持不变）">刷新队列</button>
+            <button class="sm" onclick="pushAll()" title="把整份队列一次性送进洛雪“稍后播放”（不打断当前播放）">推送整份队列</button>
+            <button id="radio-btn" class="sm" onclick="toggleRadio()" title="从当前推荐队列中按 ID 连续精确播放曲库歌曲">▶ 连续播放</button>
           </div>
         </div>
 
-        <!-- 多种子栏 -->
+        <!-- 统一多种子栏 -->
         <div class="seed-bar" id="seed-bar">
-          <span class="muted">未选择种子：点上方“+ 设为种子”或在下方曲库点选多首歌曲</span>
+          <span class="muted">未选择种子：点上方“找相似 / + 设为种子”或在下方曲库点选多首歌曲</span>
         </div>
 
         <div id="radio-banner"></div>
         <div id="note-box"></div>
         <div id="rec-list" class="rec-list">
-          <div class="muted" style="padding:12px 0">点击“刷新推荐”生成列表…</div>
+          <div class="muted" style="padding:12px 0">正在加载推荐连播队列…</div>
         </div>
       </section>
 
