@@ -601,12 +601,22 @@ class Collector:
         with self.lock:
             state = dict(self.latest)
             zero_at = self._zero_progress_at
+            error_since = self._error_since
             self._pending_collect.clear()             # 这一拍以采样到的状态为准
         # 避开洛雪 setProgress(0, 0) 与 duration=0 之间微秒级的半帧窗口，防止切歌瞬间误判 seek_back / replay
         if (zero_at > 0.0 and 0.0 <= now - zero_at < 0.25
                 and float(state.get("progress") or 0.0) == 0.0
                 and float(state.get("duration") or 0.0) > 0.0):
             return []
+        # 严格遵守 error_debounce：切歌启动期（duration<=0，0.35s switch_tick 或 3s 采样）洛雪常短暂上报 status=error，
+        # 绝不能让 PlayTracker.on_sample 绕过 Collector 的 10s 防抖提前发射虚假 source_error 击穿音源健康与连播！
+        if str(state.get("status") or "") == "error":
+            err_age = (now - error_since) if error_since > 0.0 else 0.0
+            if float(state.get("duration") or 0.0) <= 0.0:
+                if err_age < self.error_debounce:
+                    return []                         # 启动加载期 error：统一交给 _confirm_error / _settle_error_before_switch 确认
+            elif err_age < 1.0:
+                state["status"] = "paused"            # 播到一半 <1s 瞬时 error 脉冲：暂按缓冲过渡，≥1s 持续报错仍由采样路径结算 END_ERROR
         if now < self._connected_at + self.collect_grace:
             state.pop("collect", None)                # 连接刚建立：洛雪的收藏列表可能还没加载完，collect 不可信
         with self._tracker_lock:

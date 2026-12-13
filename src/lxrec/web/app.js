@@ -367,6 +367,9 @@ function renderAutoDJ(dj) {
       ? `<span class="pill accent">⏭ 即将自动续播（剩余 ≤ ${Math.round(Number(dj.prequeue_seconds || 35))}s 静默预排）</span>`
       : '<span class="pill">队列第 1 首（开启后自动续播）</span>');
   const reasons = (nxt.reasons || []).join("；");
+  const alertHtml = dj.source_alert
+    ? `<div class="nextup-reasons" style="color:var(--warn)">⚠ ${esc(dj.source_alert)}</div>`
+    : "";
   nextEl.innerHTML = `
     <div class="nextup-info">
       <div class="nextup-row">
@@ -381,6 +384,7 @@ function renderAutoDJ(dj) {
         ${reasons ? `推荐理由：${esc(reasons)}` : "与下方「推荐连播队列」第 1 首完全一致"}
         ${dj.last_action ? ` · <span>${esc(dj.last_action)}</span>` : ""}
       </div>
+      ${alertHtml}
     </div>
     <div class="nextup-ops">
       <button class="sm" onclick="autodjAction('reroll')" title="跳过当前队首并顺延到队列下一首">跳过 / 换一首</button>

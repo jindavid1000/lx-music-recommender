@@ -174,6 +174,7 @@ class AutoDJController:
         self.max_error_slip_rescues: int = max(1, int(acfg.get("max_error_slip_rescues", 4)))
         self.error_slip_cooldown_seconds: float = max(0.0, float(acfg.get("error_slip_cooldown_seconds", 5.0)))
         self._last_error_slip_ts: float = 0.0
+        self._last_stage4_ts: float = 0.0
 
         self._load_state()
         if self.enabled:
@@ -489,28 +490,40 @@ class AutoDJController:
                 key = (normalize_key(name), normalize_key(singer))
                 # 0) 黄金信号：当前曲目出现 status=error 脉冲（哪怕只有 0.3 秒）——用户手动切歌前绝不会先报 error，
                 #    所以「X 报 error 后紧接着切到别的歌」= 洛雪因音源错误自动跳进了试听列表。
+                #    边界保护：对非 Auto-DJ 管控曲目在启动瞬间（duration=0、从未进入播放）的短暂 abort error 不记录脉冲。
                 if status == "error":
-                    pulse = self._error_pulse
-                    same_pulse = pulse is not None and tracks_equivalent(
-                        str(pulse.get("title") or ""), str(pulse.get("singer") or ""), name, singer,
+                    tp_prev = self._track_progress
+                    was_playing_same = bool(
+                        tp_prev is not None
+                        and float(tp_prev.get("duration") or 0.0) > 0.0
+                        and tracks_equivalent(str(tp_prev.get("title") or ""), str(tp_prev.get("singer") or ""), name, singer)
                     )
-                    if same_pulse and pulse.get("active"):
-                        pulse["last_ts"] = now
-                        pulse["count"] = int(pulse.get("count") or 1) + 1
-                    else:
-                        tp_prev = self._track_progress
-                        self._error_pulse = {
-                            "title": name,
-                            "singer": singer,
-                            "key": key,
-                            "first_ts": now,
-                            "last_ts": now,
-                            "count": 1,
-                            "active": True,
-                            "progress": float(tp_prev.get("last_progress") or 0.0) if tp_prev and tp_prev.get("key") == key else float(snap.get("progress") or 0.0),
-                            "duration": float(tp_prev.get("duration") or 0.0) if tp_prev and tp_prev.get("key") == key else duration,
-                            "track_id": (tp_prev.get("track_id") if tp_prev and tp_prev.get("key") == key else None),
-                        }
+                    is_managed = (
+                        _matches_track(self._active_prequeued_track, tr.id if tr else None, key, singer)
+                        or _matches_track(self._pending_takeover, tr.id if tr else None, key, singer)
+                        or _matches_track(self._playing_autodj_track, tr.id if tr else None, key, singer)
+                    )
+                    if duration > 0.0 or was_playing_same or is_managed:
+                        pulse = self._error_pulse
+                        same_pulse = pulse is not None and tracks_equivalent(
+                            str(pulse.get("title") or ""), str(pulse.get("singer") or ""), name, singer,
+                        )
+                        if same_pulse and pulse.get("active"):
+                            pulse["last_ts"] = now
+                            pulse["count"] = int(pulse.get("count") or 1) + 1
+                        else:
+                            self._error_pulse = {
+                                "title": name,
+                                "singer": singer,
+                                "key": key,
+                                "first_ts": now,
+                                "last_ts": now,
+                                "count": 1,
+                                "active": True,
+                                "progress": float(tp_prev.get("last_progress") or 0.0) if was_playing_same else float(snap.get("progress") or 0.0),
+                                "duration": float(tp_prev.get("duration") or 0.0) if was_playing_same else duration,
+                                "track_id": (tp_prev.get("track_id") if was_playing_same else (tr.id if tr is not None else None)),
+                            }
                 else:
                     pulse = self._error_pulse
                     if pulse is not None and pulse.get("active"):
@@ -869,10 +882,46 @@ class AutoDJController:
                     seed_labels.append({"id": t.id, "title": t.title, "singer": t.artist_name})
         return seed_labels
 
+    def _source_alert_locked(self, now: Optional[float] = None) -> str:
+        """当洛雪默认跨源首位 kw 明显故障时给出可操作提示（searchPlay 在洛雪 v2.12.7 源码中无法指定音源，固定按 kw→kg→tx→wy→mg 匹配）。"""
+        ts = time.time() if now is None else float(now)
+        health = self.app.source_health_summary(ts)
+        kw = health.get("kw") or {}
+        if kw.get("status") != "bad":
+            return ""
+        if self.queue.scope == "library":
+            return ""
+        healthy_alt = [s for s in ("wy", "tx", "mg") if (health.get(s) or {}).get("status") == "ok"]
+        if healthy_alt:
+            return (
+                f"洛雪 kw 音源近期大量失败（成功率 {int(round(float(kw.get('rate') or 0.0) * 100))}%），"
+                f"库外 searchPlay 受阻；建议在洛雪检查自定义音源，或切至「曲库重温」优先走健康源（{'/'.join(healthy_alt)}）"
+            )
+        return (
+            f"洛雪 kw 音源近期大量失败（成功率 {int(round(float(kw.get('rate') or 0.0) * 100))}%），"
+            "库外 searchPlay 易命中失效源；建议在洛雪检查或更换自定义音源"
+        )
+
+    def _pick_recovery_candidate_locked(self, now: float) -> Optional[Dict[str, Any]]:
+        """选下一首救场曲目：mixed 模式下若 kw 已明确挂掉，优先挑队列里带非 kw 健康精确源的曲目，避免继续往坏 kw 撞。"""
+        health = self.app.source_health_summary(now)
+        if self.queue.scope == "mixed" and (health.get("kw") or {}).get("status") == "bad":
+            for row in list(self.queue.items):
+                tid = str(row.get("track_id") or "")
+                with self.app.lock:
+                    tr = self.app.catalog.get(tid)
+                if tr is None or not tr.playable_entries:
+                    continue
+                alt = self._next_untried_entry(tr, tid, now)
+                if alt is not None and str(alt.get("source") or "") != "kw":
+                    return dict(row)
+        return self.queue.head()
+
     def status(self) -> Dict[str, Any]:
         with self._lock:
+            now_s = time.time()
             if not self.queue.is_initialized() and len(self.app.catalog) > 0:
-                self._ensure_queue_locked(time.time())
+                self._ensure_queue_locked(now_s)
             else:
                 self._sync_next_up_locked()
             seed_labels = self._seed_labels_locked()
@@ -903,6 +952,7 @@ class AutoDJController:
                 "prequeue_miss_count": self.prequeue_miss_count,
                 "takeover_count": self.takeover_count,
                 "error_slip_rescues": self._error_slip_rescues,
+                "source_alert": self._source_alert_locked(now_s),
                 "last_action": self.last_action,
                 "last_action_ts": self.last_action_ts,
                 "recent_history": list(self._recent_history[-15:]),
@@ -2226,6 +2276,11 @@ class AutoDJController:
                     return
 
                 # 阶段 4：该歌所有可用音源与跨源检索均确认耗尽，严格从统一队列队首取下一首健康曲目救场
+                if grace > 0.0:
+                    gap = time.time() - self._last_stage4_ts
+                    if gap < 3.0:
+                        time.sleep(max(0.0, 3.0 - gap))
+                now2 = time.time()
                 with self._lock:
                     self._failed_ids[failed_tid] = now2
                     self.queue.consume(failed_tid)
@@ -2235,26 +2290,28 @@ class AutoDJController:
                     if self._playing_autodj_track and self._playing_autodj_track.get("track_id") == failed_tid:
                         self._playing_autodj_track = None
                     self._consecutive_errors += 1
+                    alert = self._source_alert_locked(now2)
                     if self._consecutive_errors > self.max_consecutive_errors:
                         self._sync_next_up_locked()
                         self.phase = "standby"
                         self.phase_label = "连续音源失败，已暂停补推"
-                        self.last_action = f"连续 {self.max_consecutive_errors} 首音源失败，暂停自动补推，请检查洛雪音源"
+                        self.last_action = alert or f"连续 {self.max_consecutive_errors} 首音源失败，暂停自动补推，请检查洛雪音源"
                         self.last_action_ts = now2
                         self.app.notify_stream()
                         return
                     self._refill_queue_locked(now2, current_tid=failed_tid)
-                    cand = self.queue.head()
+                    cand = self._pick_recovery_candidate_locked(now2)
                     if cand is None:
                         self.phase = "standby"
                         self.phase_label = "待命中（暂无更多健康候选）"
-                        self.last_action = f"《{failed_title}》全部音源失败，且当前无更多健康候选"
+                        self.last_action = alert or f"《{failed_title}》全部音源失败，且当前无更多健康候选"
                         self.last_action_ts = now2
                         self.app.notify_stream()
                         return
                     push_item, attempt_meta = self._prepare_push(cand, play_later=False, strategy_prefix="autodj_recover")
                     self._record_attempt(cand["track_id"], attempt_meta)
                     self._last_recovered = (cand["track_id"], now2)
+                    self._last_stage4_ts = now2
                     self._playing_autodj_track = cand
                     self._push_history(cand["track_id"])
                     self.queue.consume(cand["track_id"])

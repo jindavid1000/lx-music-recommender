@@ -858,6 +858,95 @@ class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
                 app.autodj.stop()
                 app.store.close()
 
+    def test_collector_tick_never_bypasses_error_debounce_on_switch_or_transient_error(self):
+        """回归（18:24《当你》+0.85s 虚假 source_error 根因）：Collector.tick() 在 error_debounce 期内绝不提前发射 EV_SOURCE_ERROR。"""
+        import socket
+        from lxrec.signals.collector import Collector, PlayTracker
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        seen = []
+        cfg = (
+            Config.load()
+            .override("lx.source_error_debounce_seconds", 10.0)
+            .override("lx.source_error_skip_confirm_seconds", 3.5)
+        )
+        tracker = PlayTracker(cfg, resolver=lambda t, s: (f"id:{t}", None))
+        col = Collector(cfg, tracker, seen.extend, "127.0.0.1", port)
+        t0 = 1000.0
+        # 1) 切歌启动期：name=当你, duration=0, status=error → 0.35s / 3.0s 采样 tick 均不得绕过 10s 防抖发 source_error
+        with col.lock:
+            col.latest.update({"status": "error", "name": "当你", "singer": "林俊杰", "duration": 0.0, "progress": 0.0})
+        col._on_status("error", t0)
+        self.assertEqual(col.tick(now=t0 + 0.35), [])
+        self.assertEqual(col.tick(now=t0 + 3.0), [])
+        self.assertEqual(seen, [])
+
+        # 随后洛雪正常加载起播：取消防抖，打开正常播放实例，零虚假 source_error！
+        with col.lock:
+            col.latest.update({"status": "playing", "duration": 251.3, "progress": 0.5, "volume": 100, "mute": False})
+        col._on_status("playing", t0 + 1.2)
+        col.tick(now=t0 + 1.3)
+        self.assertIsNotNone(tracker.current)
+        self.assertEqual(tracker.current["name"], "当你")
+        self.assertEqual(seen, [])
+
+        # 2) 播放中途出现 0.5s 瞬时 error 且 duration > 0：tick() 在防抖期内按缓冲暂停处理，绝不提前结算 END_ERROR
+        with col.lock:
+            col.latest.update({"status": "error", "progress": 60.0})
+        col._on_status("error", t0 + 60.0)
+        evs_mid = col.tick(now=t0 + 60.5)
+        self.assertEqual(evs_mid, [])
+        self.assertIsNotNone(tracker.current)
+        self.assertEqual(seen, [])
+        # 取消后台 timer 防止测试后泄露
+        col._on_status("playing", t0 + 61.0)
+
+    def test_source_health_dedup_and_kw_bad_alert_prefers_healthy_non_kw_recovery(self):
+        """同一次失败不双计 source_health；kw 明确故障时暴露 source_alert 且 mixed 救场优先挑非 kw 健康源。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            try:
+                # 1) 同一次失败同时经 _health_watch 与 _note_entry_failure 仅计 1 次（不再 2x 虚高）
+                entry_kw = app.catalog.get("l:default_slip").lx_entries[0]
+                app.ingest([{"event_id": "se_dedup", "type": R.EV_SOURCE_ERROR, "ts": time.time(), "track_id": "l:default_slip"}])
+                app._note_entry_failure("l:default_slip", entry_kw)
+                self.assertEqual(app.source_health["kw"]["fail"], 1)
+
+                # 2) 让 kw 达到 bad（3 次不同曲目失败，rate=0.0），wy 为 ok → 触发 source_alert 且救场优先选带 wy 的曲目
+                app._note_source_result("kw", False, "歌2", track_id="t_bad_2")
+                app._note_source_result("kw", False, "歌3", track_id="t_bad_3")
+                app._note_source_result("wy", True, track_id="l:manual_pick")
+
+                app.autodj.configure(enabled=True, scope="mixed", limit=6)
+                app.autodj.stop()
+                st = app.autodj.status()
+                self.assertIn("kw", st["source_alert"])
+                self.assertIn("wy", st["source_alert"])
+
+                # 队列队首放一首 discover 曲，后面包含带健康 wy 源的库内曲 → _pick_recovery_candidate_locked 优先选非 kw 健康曲
+                app.autodj.action("pin_next", track_id="d:faxue")
+                picked = app.autodj._pick_recovery_candidate_locked(time.time())
+                self.assertIsNotNone(picked)
+                picked_tr = app.catalog.get(picked["track_id"])
+                self.assertTrue(any(e["source"] == "wy" for e in picked_tr.playable_entries))
+
+                # 3) 非 Auto-DJ 管控曲目启动瞬间（duration=0, status=error）不误立 _error_pulse
+                app.autodj._track_progress = None
+                app.autodj._error_pulse = None
+                app.autodj._active_prequeued_track = None
+                app.autodj._playing_autodj_track = None
+                app.autodj._pending_takeover = None
+                app.autodj.on_player_state({"status": "error", "name": "爱笑的眼睛", "singer": "林俊杰", "duration": 0.0, "progress": 0.0})
+                self.assertIsNone(app.autodj._error_pulse)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

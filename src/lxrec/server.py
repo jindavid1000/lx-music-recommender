@@ -94,6 +94,7 @@ class App:
         # 精确播放失败记录与音源健康统计（均持久化在 EventStore.state）
         self.entry_failures: Dict[Tuple[str, str, str], float] = {}
         self.source_health: Dict[str, Dict[str, Any]] = {}
+        self._recent_health_fail: Dict[Tuple[str, str], float] = {}
         self.retry_stats = {"retried": 0, "switched_source": 0, "search_rescued": 0}
         self._exact_pushed: Dict[str, Tuple[float, Dict[str, Any], Dict[str, Any]]] = {}
         self._search_rescued: Dict[str, float] = {}
@@ -785,11 +786,18 @@ class App:
             except Exception as exc:                   # noqa: BLE001
                 self.last_error = f"保存音源健康记录出错：{exc}"
 
-    def _note_source_result(self, source: str, ok: bool, title: str = "") -> None:
+    def _note_source_result(self, source: str, ok: bool, title: str = "", *, track_id: str = "") -> None:
         if not source:
             return
         now = time.time()
         with self.lock:
+            if not ok and track_id:
+                # 防重复计次：同一次失败既经 _health_watch 又经 _note_entry_failure 时只计 1 次
+                dedup_key = (str(track_id), str(source))
+                prev_ts = self._recent_health_fail.get(dedup_key, 0.0)
+                if now - prev_ts <= 15.0:
+                    return
+                self._recent_health_fail[dedup_key] = now
             rec = self.source_health.setdefault(source, {"ok": 0, "fail": 0, "last_ok_ts": 0.0,
                                                          "last_error_ts": 0.0, "last_error_title": ""})
             if ok:
@@ -819,9 +827,9 @@ class App:
             etype = ev.get("type")
             if etype == EV_SOURCE_ERROR or (etype == EV_PLAY_END and ev.get("end_reason") == END_ERROR):
                 track = self.catalog.get(tid)
-                self._note_source_result(str(src), False, track.title if track else tid)
+                self._note_source_result(str(src), False, track.title if track else tid, track_id=tid)
             elif etype == EV_PLAY_END and (float(ev.get("duration") or 0) > 0) and (float(ev.get("wall") or 0) >= 3.0):
-                self._note_source_result(str(src), True)
+                self._note_source_result(str(src), True, track_id=tid)
                 self._exact_pushed.pop(tid, None)
 
     def source_health_summary(self, now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
@@ -866,7 +874,7 @@ class App:
                 except Exception as exc:               # noqa: BLE001
                     self.last_error = f"保存失败记录出错：{exc}"
         track = self.catalog.get(track_id)
-        self._note_source_result(str(entry["source"]), False, track.title if track else track_id)
+        self._note_source_result(str(entry["source"]), False, track.title if track else track_id, track_id=track_id)
 
     def _entry_failed_recently(self, track_id: str, entry: Dict[str, Any], now: float) -> bool:
         ts = self.entry_failures.get((track_id, str(entry["source"]), str(entry.get("songmid"))))
