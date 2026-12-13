@@ -817,8 +817,8 @@ class AutoDJController:
                 self._refill_queue_locked(now)
                 nxt = self.next_up
                 self.last_action = (
-                    f"已标记《{title}》不想听（软排除），已顺延下一首《{nxt['title']} - {nxt['singer']}》"
-                    if nxt else f"已标记《{title}》不想听（软排除）"
+                    f"已标记《{title}》不想听（硬排除），已顺延下一首《{nxt['title']} - {nxt['singer']}》"
+                    if nxt else f"已标记《{title}》不想听（硬排除）"
                 )
                 self.last_action_ts = now
             self.app.notify_stream()

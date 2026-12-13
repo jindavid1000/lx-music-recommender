@@ -326,7 +326,8 @@ class Bench:
         shown: List[List[str]] = []
         signal_counts: Counter = Counter()
         drift_step = steps // 2 + 1
-        hard_count = int(cfg.get("session.exclusion.hard_skip_count", 3))
+        hard_count = (int(cfg.get("session.exclusion.hard_skip_count", 0))
+                      or int(cfg.get("session.exclusion.soft_skip_count", 3)))
         false_skips = 0                 # 关闭噪音过滤时：音源失败被误记成“快速跳过”的次数
         false_hard = 0                  # 因此被错误硬排除的歌数
         for uid in users:

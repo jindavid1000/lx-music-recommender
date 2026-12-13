@@ -199,6 +199,11 @@ class ContextFiltering(Base):
         self.assertAlmostEqual(got[self.victim], self.base[self.victim] * 0.5)     # 软排除 0.5 = 分数减半
         self.assert_bystander_untouched(got)
 
+    def test_skip_cooldown_temporarily_lowers_score_without_excluding(self):
+        got = self.scores_with(RecContext(skip_cooldown={self.victim: 0.6}))
+        self.assertAlmostEqual(got[self.victim], self.base[self.victim] * 0.4)     # 短期冷却 0.6 = 保留 40%，不硬剔除
+        self.assert_bystander_untouched(got)
+
     def test_recent_play_is_down_weighted(self):
         factor = float(self.cfg.get("rec.recent_play_penalty"))
         got = self.scores_with(RecContext(recent_plays={self.victim: 1.0}))

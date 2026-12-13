@@ -145,10 +145,14 @@ def classify_listen(rec: PlayRecord, th: Dict[str, Any]) -> Optional[str]:
     negative_ok = switched and observed and (
         rec.wall <= 0 or neutral <= float(th["negative_max_neutral_fraction"]) * rec.wall)
 
+    flash_sec = float(th.get("flash_skip_seconds", 3.0))
     quick = rec.listened < float(th["quick_skip_seconds"]) or ratio < float(th["quick_skip_ratio"])
     if quick and not rec.loop_mode:
+        # 极短闪过（如 < 3s 误触/切歌过渡）：中性，不计负向、不计跳过、不排除
+        if switched and flash_sec > 0.0 and rec.listened < flash_sec:
+            return None
         return "quick_skip" if negative_ok else None
-    if (switched and negative_ok
+    if (switched and negative_ok and not rec.loop_mode
             and float(th["mid_switch_min_seconds"]) <= rec.listened < float(th["mid_switch_max_seconds"])
             and ratio < float(th["effective_min_ratio"])):
         return "mid_switch"
@@ -159,6 +163,106 @@ def classify_listen(rec: PlayRecord, th: Dict[str, Any]) -> Optional[str]:
     if ratio >= float(th["shallow_min_ratio"]):
         return "listen_shallow"
     return None
+
+
+def is_rapid_switch(rec: PlayRecord, th: Dict[str, Any]) -> bool:
+    """是否为一次快速切走（含 < flash_skip_seconds 的极短闪过），用于连切翻歌与音源故障关联识别。"""
+    if any(n in NEUTRALIZING for n in rec.noise) or rec.end_reason == END_ABANDON or rec.loop_mode:
+        return False
+    if rec.end_reason != END_NEXT:
+        return False
+    observed = rec.wall > 0 or rec.listened > 0
+    if not observed:
+        return False
+    neutral = max(rec.wall - rec.listened, 0.0)
+    if rec.wall > 0 and neutral > float(th.get("negative_max_neutral_fraction", 0.5)) * rec.wall:
+        return False
+    return (rec.listened < float(th.get("quick_skip_seconds", 15))
+            or rec.listen_ratio < float(th.get("quick_skip_ratio", 0.10)))
+
+
+def classify_filtered_skips(ordered_events: Sequence[Dict[str, Any]], cfg: Config) -> Dict[int, str]:
+    """从按时间排序的事件序列中识别应被中性过滤的跳过事件，返回 {事件索引: 过滤原因}。
+
+    三类中性跳过（零负分、不计跳过、不冷却、不排除）：
+    1. source_error_skip：切走前 source_error_skip_window_seconds 内该曲刚报过音源错；
+    2. burst_skip（连切翻歌）：短窗口内（burst_skip_window_seconds）连续快速切走 ≥ burst_skip_min_count 首；
+    3. flash_skip：停留 < flash_skip_seconds 的极短闪过/误触。
+    """
+    th = cfg.get("signals.thresholds", {})
+    err_window = float(th.get("source_error_skip_window_seconds", 20.0))
+    burst_window = float(th.get("burst_skip_window_seconds", 30.0))
+    burst_min = int(th.get("burst_skip_min_count", 2))
+    flash_sec = float(th.get("flash_skip_seconds", 3.0))
+    quick_sec = float(th.get("quick_skip_seconds", 15.0))
+
+    # 1) 收集每首歌的 source_error 时间戳
+    err_times: Dict[str, List[float]] = {}
+    for ev in ordered_events:
+        if ev.get("type") == EV_SOURCE_ERROR and ev.get("track_id"):
+            err_times.setdefault(str(ev["track_id"]), []).append(float(ev.get("ts") or 0.0))
+
+    filtered: Dict[int, str] = {}
+    chain: List[Tuple[int, float]] = []
+
+    def flush_chain() -> None:
+        if burst_min > 0 and burst_window > 0.0 and len(chain) >= burst_min:
+            for c_idx, _c_ts in chain:
+                filtered.setdefault(c_idx, "burst_skip")
+        chain.clear()
+
+    # 2) 单遍扫描：识别 source_error_skip 与连切翻歌（burst_skip）
+    for idx, ev in enumerate(ordered_events):
+        etype = ev.get("type")
+        if etype in (EV_LIKE, EV_DISLIKE, EV_PLAYLIST_ADD):
+            flush_chain()
+            continue
+        if etype != EV_PLAY_END:
+            continue
+        rec = PlayRecord.from_event(ev)
+        ts = float(ev.get("ts") or 0.0)
+        rapid = is_rapid_switch(rec, th)
+        cls_name = classify_listen(rec, th) if not (any(n in NEUTRALIZING for n in rec.noise) or rec.end_reason == END_ABANDON) else None
+
+        # 伴随音源报错的跳过（同曲切走前 err_window 秒内有 source_error；允许 ≤1s 异步落盘抖动）
+        if err_window > 0.0 and (rapid or cls_name in ("quick_skip", "mid_switch")):
+            tid = rec.track_id
+            if any(-1.0 <= ts - ets <= err_window for ets in err_times.get(tid, ())):
+                filtered[idx] = "source_error_skip"
+
+        if rapid:
+            if chain and ts - chain[-1][1] > burst_window:
+                flush_chain()
+            chain.append((idx, ts))
+        else:
+            # 真正坐下来听完或听了 ≥ quick_skip_seconds 才中断当前翻歌连切链；
+            # 未观察到的暂停替换、音源失败 error 等噪音不打断连切链
+            meaningful = (
+                rec.end_reason == END_ENDED
+                or rec.listened >= quick_sec
+                or cls_name in ("listen_complete", "listen_effective", "listen_shallow", "mid_switch")
+            )
+            if meaningful:
+                flush_chain()
+    flush_chain()
+
+    # 3) 剩余未归类的极短闪过（< flash_skip_seconds）
+    if flash_sec > 0.0:
+        for idx, ev in enumerate(ordered_events):
+            if idx in filtered or ev.get("type") != EV_PLAY_END:
+                continue
+            rec = PlayRecord.from_event(ev)
+            if is_rapid_switch(rec, th) and rec.listened < flash_sec:
+                filtered[idx] = "flash_skip"
+
+    return filtered
+
+
+def detect_filtered_skips(events: Sequence[Dict[str, Any]], cfg: Config) -> Dict[str, str]:
+    """公开便捷函数：对任意事件序列按时间排序后识别中性跳过，返回 {event_id: reason}。"""
+    ordered = sorted(events, key=lambda e: float(e.get("ts") or 0.0))
+    by_idx = classify_filtered_skips(ordered, cfg)
+    return {str(ordered[idx].get("event_id") or f"#{idx}"): reason for idx, reason in by_idx.items()}
 
 
 class LoopState:

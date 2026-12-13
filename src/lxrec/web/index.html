@@ -136,9 +136,13 @@
 
       <section class="card">
         <div class="card-head">
-          <h3>软 / 硬排除（持久化可撤销）</h3>
-          <span id="excl-count" class="muted">0 首</span>
+          <h3>硬 / 软排除（持久化可撤销）</h3>
+          <div class="excl-head-actions">
+            <span id="excl-count" class="muted">0 首</span>
+            <button id="clear-soft-btn" class="sm" onclick="clearSoftExclusions()" style="display:none" title="一键清空因多次跳过产生的软排除（保留明确点过「不喜欢」的硬排除）">清空软排除</button>
+          </div>
         </div>
+        <div class="muted excl-hint">区分「明确不喜欢（硬排除）」与「多次跳过暂避（软排除）」；单次跳过与翻歌连切仅短暂冷却，不会拉黑喜欢的歌。</div>
         <div id="excl-body" class="muted">暂无排除歌曲</div>
       </section>
 

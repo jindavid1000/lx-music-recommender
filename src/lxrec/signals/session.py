@@ -1,11 +1,19 @@
-"""会话聚合、时间衰减、饱和保护、软/硬排除与用户偏好向量。
+"""会话聚合、时间衰减、饱和保护、短期冷却、软/硬排除与用户偏好向量。
 
-流程（与需求文档“会话聚合 / 衰减与饱和”一致）：
-1. 事件按时间排序，相邻事件间隔 > gap_minutes 视为新会话；
-2. 每个会话内：正负分离累计 → 单曲 → 单艺人 → 单流派 三级正向饱和上限；
-3. 每条信号按时间衰减（半衰期 half_life_days）加权；衰减在每次重建时按“当前时间”计算；
-4. 负向信号单独累计，进入软排除；同一首被跳过 ≥ hard_skip_count 次升级为硬排除；
-5. 各会话分别得到偏好向量，再做带权合并为长期偏好；最近一个会话单独保留作为“情境”向量。
+流程（与需求文档“会话聚合 / 衰减与饱和”及人性化跳过语义一致）：
+1. 事件按时间排序，先识别并中性过滤三类噪音跳过：连切翻歌（burst_skip）、伴随音源报错的跳过（source_error_skip）、
+   极短闪过（flash_skip）；
+2. 相邻事件间隔 > gap_minutes 视为新会话；
+3. 跳过语义分层（跳过 ≠ 不喜欢）：
+   - 用户曲库曲目（origin == "library"）或已有正向历史（like / playlist_add / listen_complete）的曲目：
+     主动跳过仅进入短期防复读冷却（skip_cooldown，默认 2 小时），零负向权重、不累计跳过、不进排除；
+   - 库外非收藏曲目：1–2 次跳过仅短期冷却，不污染长期画像、不进软排除；
+     跨不同会话（间隔 ≥ skip_min_gap_minutes，默认 30 分钟）累计跳过 ≥ soft_skip_count（默认 3 次），
+     才进入温和的软排除（默认 7 天降权）；
+   - 显式「不喜欢」按钮（dislike）：默认立即硬排除（90 天，可撤销）并记明确负向反馈（-6.0）；
+4. 每个会话内：正负分离累计 → 单曲 → 单艺人 → 单流派 三级正向饱和上限；
+5. 每条信号按时间衰减（半衰期 half_life_days）加权；衰减在每次重建时按“当前时间”计算；
+6. 各会话分别得到偏好向量，再做带权合并为长期偏好；最近一个会话单独保留作为“情境”向量。
 
 注意：会话缓存里存的是**未衰减**的分数。衰减必须随“现在”推进而变化，
 如果把衰减后的向量缓存起来，已结束的会话就会永远停在结束那一刻的权重上。
@@ -13,12 +21,12 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..catalog import Catalog
 from ..config import Config
 from ..linalg import Vector, add_scaled, cosine, norm, normalize, zeros
-from .rules import EV_REVOKE_EXCLUSION, LoopState, score_event
+from .rules import EV_REVOKE_EXCLUSION, LoopState, classify_filtered_skips, score_event
 
 SKIP_SIGNALS = ("quick_skip", "mid_switch")
 
@@ -43,69 +51,206 @@ def decay_factor(ts: float, now: float, half_life_days: float) -> float:
 
 
 class ExclusionState:
-    """软排除（降权）与硬排除（不再进 Top N）；可撤销、有留存期限。
+    """短期跳过冷却（skip_cooldown）、软排除（多次跨会话跳过暂避）与硬排除（明确不喜欢）；可撤销、有留存期限。"""
 
-    进入软排除的两种方式：被跳过过（quick_skip / mid_switch），或被标记“不喜欢”；
-    同一首被跳过 ≥ hard_skip_count 次才升级为硬排除。“不喜欢”按需求只做软排除（-6 进偏好向量的负向分量）。
-    """
-
-    def __init__(self, skip_count: Optional[Dict[str, int]] = None, last_skip_ts: Optional[Dict[str, float]] = None,
-                 dislike_ts: Optional[Dict[str, float]] = None):
+    def __init__(
+        self,
+        skip_count: Optional[Dict[str, int]] = None,
+        last_skip_ts: Optional[Dict[str, float]] = None,
+        dislike_ts: Optional[Dict[str, float]] = None,
+        cooldown_ts: Optional[Dict[str, float]] = None,
+    ):
         self.skip_count: Dict[str, int] = dict(skip_count or {})
         self.last_skip_ts: Dict[str, float] = dict(last_skip_ts or {})
         self.dislike_ts: Dict[str, float] = dict(dislike_ts or {})
+        self.cooldown_ts: Dict[str, float] = dict(cooldown_ts or {})
 
-    def note_skip(self, track_id: str, ts: float, hard_ttl_days: float, now: float) -> None:
+    def note_cooldown(self, track_id: str, ts: float) -> None:
+        """记录短期跳过冷却（仅短期避开，不计入排除、不污染长期画像）。"""
+        self.cooldown_ts[track_id] = max(self.cooldown_ts.get(track_id, 0.0), ts)
+
+    def note_skip(
+        self,
+        track_id: str,
+        ts: float,
+        hard_ttl_days: float,
+        now: float,
+        min_gap_seconds: float = 0.0,
+    ) -> Tuple[int, bool]:
+        """登记一次未受保护曲目的有效主动跳过。返回 (累计跨会话跳过次数, 本次是否新增计数)。"""
+        self.note_cooldown(track_id, ts)
         last = self.last_skip_ts.get(track_id)
-        if last is not None and now - last > hard_ttl_days * 86400:
+        if last is not None and hard_ttl_days > 0 and ts - last > hard_ttl_days * 86400:
             self.skip_count[track_id] = 0        # 留存期已过，重新计数
+            last = None
+        if last is not None and min_gap_seconds > 0 and ts - last < min_gap_seconds:
+            # 同一会话内重复切走：只刷新短期冷却，不叠加跨会话跳过次数
+            return self.skip_count.get(track_id, 0), False
         self.skip_count[track_id] = self.skip_count.get(track_id, 0) + 1
         self.last_skip_ts[track_id] = ts
+        return self.skip_count[track_id], True
 
     def note_dislike(self, track_id: str, ts: float) -> None:
         self.dislike_ts[track_id] = ts
 
     def revoke(self, track_id: str) -> None:
-        """撤销排除：用户显式喜欢该歌，或在看板手动撤销。"""
+        """撤销单曲全部排除与冷却：用户显式喜欢该歌，或在看板手动撤销。"""
         self.skip_count.pop(track_id, None)
         self.last_skip_ts.pop(track_id, None)
         self.dislike_ts.pop(track_id, None)
+        self.cooldown_ts.pop(track_id, None)
 
-    def is_hard(self, track_id: str, now: float, hard_skip_count: int, hard_ttl_days: float) -> bool:
-        if self.skip_count.get(track_id, 0) < hard_skip_count:
+    def revoke_skips(self, track_id: str) -> None:
+        """撤销单曲因跳过产生的软排除与冷却（保留显式「不喜欢」硬排除）。"""
+        self.skip_count.pop(track_id, None)
+        self.last_skip_ts.pop(track_id, None)
+        self.cooldown_ts.pop(track_id, None)
+
+    def revoke_soft(self, ts: float, cfg: Config) -> int:
+        """清空所有非硬排除的跳过软排除与冷却记录（保留显式「不喜欢」硬排除）。"""
+        hard_skip = int(cfg.get("session.exclusion.hard_skip_count", 0))
+        hard_ttl = float(cfg.get("session.exclusion.hard_ttl_days", 90))
+        cleared = 0
+        for tid in list(self.skip_count):
+            is_hard_by_skip = (
+                hard_skip > 0
+                and self.skip_count.get(tid, 0) >= hard_skip
+                and self.last_skip_ts.get(tid) is not None
+                and 0.0 <= ts - self.last_skip_ts[tid] <= hard_ttl * 86400
+            )
+            if is_hard_by_skip:
+                continue
+            if self.is_soft(tid, ts, cfg):
+                cleared += 1
+            self.skip_count.pop(tid, None)
+            self.last_skip_ts.pop(tid, None)
+            self.cooldown_ts.pop(tid, None)
+        for tid in list(self.cooldown_ts):
+            if tid not in self.dislike_ts:
+                self.cooldown_ts.pop(tid, None)
+        return cleared
+
+    def is_disliked(self, track_id: str, now: float, cfg: Config) -> bool:
+        disliked_at = self.dislike_ts.get(track_id)
+        if disliked_at is None:
             return False
+        dislike_hard = bool(cfg.get("session.exclusion.dislike_hard", True))
+        ttl_days = (float(cfg.get("session.exclusion.hard_ttl_days", 90)) if dislike_hard
+                    else float(cfg.get("session.exclusion.soft_ttl_days", 7)))
+        return 0.0 <= now - disliked_at <= ttl_days * 86400
+
+    def is_hard(
+        self,
+        track_id: str,
+        now: float,
+        hard_skip_count: int = 0,
+        hard_ttl_days: float = 90.0,
+        dislike_hard: bool = True,
+    ) -> bool:
+        if dislike_hard:
+            disliked_at = self.dislike_ts.get(track_id)
+            if disliked_at is not None and 0.0 <= now - disliked_at <= hard_ttl_days * 86400:
+                return True
+        if hard_skip_count > 0 and self.skip_count.get(track_id, 0) >= hard_skip_count:
+            last = self.last_skip_ts.get(track_id)
+            if last is not None and 0.0 <= now - last <= hard_ttl_days * 86400:
+                return True
+        return False
+
+    def is_hard_cfg(self, track_id: str, now: float, cfg: Config) -> bool:
+        return self.is_hard(
+            track_id,
+            now,
+            int(cfg.get("session.exclusion.hard_skip_count", 0)),
+            float(cfg.get("session.exclusion.hard_ttl_days", 90)),
+            bool(cfg.get("session.exclusion.dislike_hard", True)),
+        )
+
+    def is_soft(self, track_id: str, now: float, cfg: Config) -> bool:
+        if self.is_hard_cfg(track_id, now, cfg):
+            return False
+        soft_skip_count = int(cfg.get("session.exclusion.soft_skip_count", 3))
+        soft_ttl = float(cfg.get("session.exclusion.soft_ttl_days", 7)) * 86400
         last = self.last_skip_ts.get(track_id)
-        return last is not None and now - last <= hard_ttl_days * 86400
+        skipped_enough = (
+            soft_skip_count > 0
+            and self.skip_count.get(track_id, 0) >= soft_skip_count
+            and last is not None
+            and 0.0 <= now - last <= soft_ttl
+        )
+        dislike_hard = bool(cfg.get("session.exclusion.dislike_hard", True))
+        disliked_at = self.dislike_ts.get(track_id)
+        disliked_soft = (not dislike_hard) and disliked_at is not None and 0.0 <= now - disliked_at <= soft_ttl
+        return skipped_enough or disliked_soft
+
+    def cooldown_penalty(self, track_id: str, now: float, cfg: Config) -> float:
+        """短期防复读冷却降权（默认 2 小时内避开，不拉黑、不污染长期画像）。"""
+        hours = float(cfg.get("session.exclusion.skip_cooldown_hours", 2.0))
+        if hours <= 0.0:
+            return 0.0
+        ts = self.cooldown_ts.get(track_id)
+        if ts is not None and 0.0 <= now - ts <= hours * 3600.0:
+            return float(cfg.get("session.exclusion.skip_cooldown_penalty", 0.6))
+        return 0.0
 
     def penalty(self, track_id: str, now: float, cfg: Config) -> float:
-        """返回排序降权系数 0~1（越高降得越多）。硬排除由 is_hard 单独判断。
-
-        软排除的留存期 soft_ttl_days：窗口内被跳过过、或被标记过不喜欢，都按 soft_penalty 降权。
-        """
-        if self.is_hard(track_id, now, int(cfg.get("session.exclusion.hard_skip_count", 3)),
-                        float(cfg.get("session.exclusion.hard_ttl_days", 90))):
+        """返回软/硬排除的排序降权系数 0~1（越高降得越多）。短期冷却由 cooldown_penalty 单独返回。"""
+        if self.is_hard_cfg(track_id, now, cfg):
             return 1.0
-        soft_ttl = float(cfg.get("session.exclusion.soft_ttl_days", 30)) * 86400
-        last = self.last_skip_ts.get(track_id)
-        skipped_recently = (self.skip_count.get(track_id, 0) > 0 and last is not None
-                            and 0.0 <= now - last <= soft_ttl)
-        disliked_at = self.dislike_ts.get(track_id)
-        disliked_recently = disliked_at is not None and 0.0 <= now - disliked_at <= soft_ttl
-        if skipped_recently or disliked_recently:
+        if self.is_soft(track_id, now, cfg):
             return float(cfg.get("session.exclusion.soft_penalty", 0.5))
         return 0.0
 
+    def active_entries(self, now: float, cfg: Config) -> List[Dict[str, Any]]:
+        """返回当前仍在有效期内的硬/软排除条目（不含短期冷却或已过期记录）。"""
+        entries: List[Dict[str, Any]] = []
+        candidates = sorted(set(self.skip_count) | set(self.dislike_ts))
+        for tid in candidates:
+            hard = self.is_hard_cfg(tid, now, cfg)
+            soft = (not hard) and self.is_soft(tid, now, cfg)
+            if not (hard or soft):
+                continue
+            disliked = self.is_disliked(tid, now, cfg)
+            sc = int(self.skip_count.get(tid, 0))
+            if hard and disliked:
+                reason = "dislike"
+            elif hard:
+                reason = "hard_skip"
+            elif disliked:
+                reason = "dislike"
+            else:
+                reason = "repeated_skip"
+            entries.append({
+                "track_id": tid,
+                "skip_count": sc,
+                "disliked": disliked,
+                "hard": hard,
+                "level": "hard" if hard else "soft",
+                "reason": reason,
+            })
+        entries.sort(key=lambda r: (0 if r["hard"] else 1, -r["skip_count"], r["track_id"]))
+        return entries
+
     def to_dict(self) -> Dict[str, Any]:
-        return {"skip_count": dict(self.skip_count), "last_skip_ts": dict(self.last_skip_ts),
-                "dislike_ts": dict(self.dislike_ts)}
+        return {
+            "skip_count": dict(self.skip_count),
+            "last_skip_ts": dict(self.last_skip_ts),
+            "dislike_ts": dict(self.dislike_ts),
+            "cooldown_ts": dict(self.cooldown_ts),
+        }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ExclusionState":
-        return cls(d.get("skip_count") or {}, d.get("last_skip_ts") or {}, d.get("dislike_ts") or {})
+        return cls(
+            d.get("skip_count") or {},
+            d.get("last_skip_ts") or {},
+            d.get("dislike_ts") or {},
+            d.get("cooldown_ts") or {},
+        )
 
 
 class PreferenceModel:
-    """单个用户的偏好状态：长期偏好向量 + 情境（最近会话）向量 + 各维度偏置 + 排除状态。"""
+    """单个用户的偏好状态：长期偏好向量 + 情境（最近会话）向量 + 各维度偏置 + 排除/冷却状态。"""
 
     def __init__(self, catalog: Catalog, cfg: Config, features: Optional[Dict[str, Vector]] = None,
                  user_id: str = "default", dim: Optional[int] = None):
@@ -120,11 +265,12 @@ class PreferenceModel:
         self.bias: Dict[str, Dict[str, float]] = {"artist": {}, "subgenre": {}, "genre": {}, "tag": {}}
         self.track_scores: Dict[str, Dict[str, float]] = {}
         self.signal_counts: Counter = Counter()
+        self.filtered_skip_counts: Counter = Counter()
         self.impressions: Dict[str, Dict[str, Any]] = {}
         self.exclusion = ExclusionState()
         self.loop = LoopState()
         self.last_ts: Optional[float] = None
-        self._session_cache: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+        self._session_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
     # ---------- 写入 ----------
     def apply(self, events: Iterable[Dict[str, Any]], now: Optional[float] = None) -> int:
@@ -136,6 +282,12 @@ class PreferenceModel:
         self.rebuild(now)
         return len(new)
 
+    def _is_library_track(self, track_id: str) -> bool:
+        if bool(self.catalog.meta.get("synthetic", False)):
+            return False
+        track = self.catalog.get(track_id)
+        return track is not None and track.origin == "library"
+
     def rebuild(self, now: Optional[float] = None) -> None:
         if self.features:       # 第一首歌的特征到来之前维度只是占位值（32）：按真实特征的维度对齐，否则会越界
             dim = len(next(iter(self.features.values())))
@@ -144,45 +296,95 @@ class PreferenceModel:
                 self.vector, self.session_vector = zeros(dim), zeros(dim)
         if not self.events:
             return
+        ordered = sorted(self.events, key=lambda e: float(e.get("ts") or 0.0))
+        filtered_by_idx = classify_filtered_skips(ordered, self.cfg)
+        filtered_counts: Counter = Counter(filtered_by_idx.values())
+
         gap = float(self.cfg.get("session.gap_minutes", 30)) * 60.0
-        sessions = split_sessions(self.events, gap)
+        indexed_sessions: List[List[Tuple[int, Dict[str, Any]]]] = []
+        prev_ts: Optional[float] = None
+        for idx, ev in enumerate(ordered):
+            ts = float(ev.get("ts") or 0.0)
+            if prev_ts is None or ts - prev_ts > gap:
+                indexed_sessions.append([])
+            indexed_sessions[-1].append((idx, ev))
+            prev_ts = ts
+
         if now is None:
-            now = max(float(e.get("ts") or 0.0) for e in self.events)
+            now = max(float(e.get("ts") or 0.0) for e in ordered)
         half_life = float(self.cfg.get("session.half_life_days", 30))
-        neg_vec_w = float(self.cfg.get("signals.negative_vector_weight", 0.3))
-        hard_count = int(self.cfg.get("session.exclusion.hard_skip_count", 3))
         hard_ttl = float(self.cfg.get("session.exclusion.hard_ttl_days", 90))
+        min_gap_sec = float(self.cfg.get("session.exclusion.skip_min_gap_minutes", 30)) * 60.0
+        neg_min_count = int(self.cfg.get("session.exclusion.skip_negative_min_count", 3))
+        protect_lib = bool(self.cfg.get("session.exclusion.protect_library_tracks", True))
+        protect_pos = bool(self.cfg.get("session.exclusion.protect_positive_tracks", True))
 
         long_vec = zeros(self.dim)
         biases: Dict[str, Dict[str, float]] = {k: defaultdict(float) for k in self.bias}
         track_scores: Dict[str, Dict[str, float]] = defaultdict(lambda: {"pos": 0.0, "neg": 0.0})
         exclusion, loop = ExclusionState(), LoopState()
+        liked_tracks: Set[str] = set()
+        positive_history: Set[str] = set()
         counts: Counter = Counter()
         impressions: Dict[str, Dict[str, float]] = {}
-        fresh: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+        fresh: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         session_vec = zeros(self.dim)
 
-        for session in sessions:
-            # 缓存键必须能唯一确定会话内容。只看（首事件, 末事件）时，时间上落在会话**中间**的迟到事件
-            # 不改变键，缓存被原样复用，这条事件就永远不计分（并发上报 / 补传时会偶发少计）。
-            # 事件只增不减且按时间稳定排序，所以（首, 末, 条数）足以判定会话是否变化。
-            key = (str(session[0].get("event_id")), str(session[-1].get("event_id")), len(session))
-            # 排除状态与循环状态依赖事件顺序，逐次回放（不能缓存）
-            for ev in session:
+        def is_protected(tid: str) -> bool:
+            if protect_pos and (tid in liked_tracks or tid in positive_history):
+                return True
+            if protect_lib and self._is_library_track(tid):
+                return True
+            return False
+
+        for sess in indexed_sessions:
+            # 排除、保护、跨会话跳过与循环状态依赖严格事件顺序，逐条回放并生成本会话的跳过处置表
+            skip_actions: Dict[int, str] = {}
+            for pos, (idx, ev) in enumerate(sess):
                 if ev.get("type") == EV_REVOKE_EXCLUSION:
-                    exclusion.revoke(str(ev.get("track_id") or ""))
+                    if ev.get("scope") == "soft":
+                        exclusion.revoke_soft(float(ev.get("ts") or 0.0), self.cfg)
+                    else:
+                        exclusion.revoke(str(ev.get("track_id") or ""))
+                    continue
+                if idx in filtered_by_idx:
+                    skip_actions[pos] = "filtered"
                     continue
                 for sig in score_event(ev, self.cfg, loop):
-                    if sig.name in SKIP_SIGNALS:
-                        exclusion.note_skip(sig.track_id, sig.ts, hard_ttl, now)
-                    elif sig.name == "like":
+                    if sig.name == "like":
+                        liked_tracks.add(sig.track_id)
                         exclusion.revoke(sig.track_id)
+                    elif sig.name == "unlike":
+                        liked_tracks.discard(sig.track_id)
+                    elif sig.name in ("playlist_add", "listen_complete"):
+                        positive_history.add(sig.track_id)
+                        exclusion.revoke_skips(sig.track_id)
                     elif sig.name == "dislike":
+                        liked_tracks.discard(sig.track_id)
+                        positive_history.discard(sig.track_id)
                         exclusion.note_dislike(sig.track_id, sig.ts)
+                    elif sig.name in SKIP_SIGNALS:
+                        if is_protected(sig.track_id):
+                            exclusion.note_cooldown(sig.track_id, sig.ts)
+                            filtered_counts["protected_skip"] += 1
+                            skip_actions[pos] = "protected"
+                        else:
+                            cnt, incremented = exclusion.note_skip(
+                                sig.track_id, sig.ts, hard_ttl, now, min_gap_sec
+                            )
+                            if neg_min_count <= 1 or (cnt >= neg_min_count and incremented):
+                                skip_actions[pos] = "negative"
+                            else:
+                                skip_actions[pos] = "cooldown_only"
+
+            # 缓存键纳入本会话的跳过处置表：既保证迟到事件改变前置状态时自动重算，
+            # 又保证已结束且未受影响的会话继续命中缓存。
+            action_sig = tuple(sorted(skip_actions.items()))
+            key = (str(sess[0][1].get("event_id")), str(sess[-1][1].get("event_id")), len(sess), action_sig)
             cached = self._session_cache.get(key)
-            if cached is None:                        # 会话已结束、未再变化：只缓存“未衰减”的分数
-                cached = self._score_session(session)
-            fresh[key] = cached                       # 复用的也要写回，否则下次重建又会把它丢掉、重新计分
+            if cached is None:
+                cached = self._score_session([ev for _i, ev in sess], skip_actions)
+            fresh[key] = cached
             for name, rec in cached["impressions"].items():
                 agg = impressions.setdefault(name, {"count": 0.0, "ts": 0.0, "times": []})
                 agg["count"] += rec["count"]
@@ -215,14 +417,20 @@ class PreferenceModel:
         self.exclusion = exclusion
         self.loop = loop
         self.signal_counts = counts
+        self.filtered_skip_counts = filtered_counts
         self.impressions = impressions
         self._session_cache = fresh
-        self.last_ts = max(float(e.get("ts") or 0.0) for e in self.events)
+        self.last_ts = max(float(e.get("ts") or 0.0) for e in ordered)
 
-    def _score_session(self, session: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    def _score_session(
+        self,
+        session: Sequence[Dict[str, Any]],
+        skip_actions: Optional[Dict[int, str]] = None,
+    ) -> Dict[str, Any]:
         """在一个会话内结算：正负分离累计 → 三级饱和。返回**未衰减**的 (歌曲, 权重, 时间)。"""
         caps = self.cfg.get("session.saturation", {})
         neg_vec_w = float(self.cfg.get("signals.negative_vector_weight", 0.3))
+        actions = skip_actions or {}
         loop = LoopState()
         pos: Dict[str, float] = defaultdict(float)
         neg: Dict[str, float] = defaultdict(float)
@@ -230,8 +438,17 @@ class PreferenceModel:
         counts: Counter = Counter()
         impressions: Dict[str, Dict[str, Any]] = {}
 
-        for ev in session:
+        for idx, ev in enumerate(session):
+            action = actions.get(idx)
+            if action == "filtered":
+                continue
             for sig in score_event(ev, self.cfg, loop):
+                if sig.name in SKIP_SIGNALS:
+                    if action == "protected":
+                        continue                        # 受保护曲目跳过：零负分、不记负向信号
+                    if action == "cooldown_only":
+                        counts[sig.name] += 1           # 单次/偶发跳过：仅短期冷却，不扣长期画像分
+                        continue
                 counts[sig.name] += 1
                 if sig.name == "impression":           # 曝光未播：只用于排序微调，不进偏好向量
                     rec = impressions.setdefault(sig.track_id, {"count": 0.0, "ts": sig.ts, "times": []})
@@ -251,8 +468,12 @@ class PreferenceModel:
                             float(caps.get("artist", 24)))
         capped = _cap_group(capped, lambda tid: (self.catalog.get(tid).genre if self.catalog.get(tid) else tid) or tid,
                             float(caps.get("genre", 60)))
-        items = [(tid, capped.get(tid, 0.0) - neg_vec_w * neg.get(tid, 0.0), ts_of[tid])
-                 for tid in ts_of if tid in capped or tid in neg]
+        items = []
+        for tid in ts_of:
+            if tid in capped or tid in neg:
+                net = capped.get(tid, 0.0) - neg_vec_w * neg.get(tid, 0.0)
+                if abs(net) > 1e-12:
+                    items.append((tid, net, ts_of[tid]))
         return {"items": items, "counts": dict(counts), "impressions": impressions}
 
     # ---------- 读取 ----------
@@ -264,12 +485,31 @@ class PreferenceModel:
     def soft_penalty(self, track_id: str, now: float) -> float:
         return self.exclusion.penalty(track_id, now, self.cfg)
 
+    def cooldown_penalty(self, track_id: str, now: float) -> float:
+        return self.exclusion.cooldown_penalty(track_id, now, self.cfg)
+
     def is_excluded(self, track_id: str, now: float) -> bool:
-        return self.exclusion.is_hard(track_id, now, int(self.cfg.get("session.exclusion.hard_skip_count", 3)),
-                                      float(self.cfg.get("session.exclusion.hard_ttl_days", 90)))
+        return self.exclusion.is_hard_cfg(track_id, now, self.cfg)
 
     def revoke_exclusion(self, track_id: str) -> None:
         self.exclusion.revoke(track_id)
+
+    def revoke_soft_exclusions(self, now: Optional[float] = None) -> int:
+        ref_now = float(self.last_ts or 0.0) if now is None else float(now)
+        return self.exclusion.revoke_soft(ref_now, self.cfg)
+
+    def active_exclusions(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        ref_now = float(self.last_ts or 0.0) if now is None else float(now)
+        return self.exclusion.active_entries(ref_now, self.cfg)
+
+    def active_cooldown_count(self, now: Optional[float] = None) -> int:
+        ref_now = float(self.last_ts or 0.0) if now is None else float(now)
+        return sum(
+            1 for tid in self.exclusion.cooldown_ts
+            if not self.is_excluded(tid, ref_now)
+            and not self.exclusion.is_soft(tid, ref_now, self.cfg)
+            and self.cooldown_penalty(tid, ref_now) > 0.0
+        )
 
     def top(self, scope: str, n: int = 10) -> List[Tuple[str, float]]:
         return sorted(self.bias.get(scope, {}).items(), key=lambda kv: -kv[1])[:n]
@@ -277,13 +517,17 @@ class PreferenceModel:
     def similarity_to(self, other: Sequence[float]) -> float:
         return cosine(self.vector, other)
 
-    def summary(self, n: int = 10) -> Dict[str, Any]:
+    def summary(self, n: int = 10, now: Optional[float] = None) -> Dict[str, Any]:
+        ref_now = float(self.last_ts or 0.0) if now is None else float(now)
+        active = self.active_exclusions(ref_now)
         return {
             "user_id": self.user_id, "n_events": len(self.events), "last_ts": self.last_ts,
             "vector_norm": norm(self.vector),
             "top_artists": self.top("artist", n), "top_subgenres": self.top("subgenre", n),
             "top_tags": self.top("tag", n), "signal_counts": dict(self.signal_counts),
-            "soft_excluded": {t: c for t, c in self.exclusion.skip_count.items()},
+            "filtered_skips": dict(self.filtered_skip_counts),
+            "cooldown_count": self.active_cooldown_count(ref_now),
+            "soft_excluded": {row["track_id"]: row["skip_count"] for row in active if not row["hard"]},
             "long_term_vs_session": cosine(self.vector, self.session_vector),
         }
 

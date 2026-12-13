@@ -134,18 +134,29 @@ class TestBehaviorFeedbackLoop(unittest.TestCase):
         self.assertEqual([e["type"] for e in evs], [R.EV_LIKE])
 
     def test_fast_skip_under_3s_captured_via_catch_up_while_paused_stays_neutral(self):
-        """开播 2.2s 就快切（早于首个 3s 采样）应准确记 quick_skip；暂停曲目被替换仍保持中性。"""
+        """开播 2.2s 闪切由 catch_up 准确记时长但按极短闪过(<3s)判中性；4.2s 主动快切记 quick_skip；暂停曲目保持中性。"""
         cfg = Config.load()
         tracker = PlayTracker(cfg, resolver=lambda t, s: (f"t:{t}", None))
         tracker.on_sample({"status": "playing", "name": "歌A", "singer": "甲", "duration": 200.0,
                            "progress": 0.2, "volume": 100, "mute": False}, 1000.0)
-        # 切歌前 SSE 已记录到播放至 2.4s
+        # 切歌前 SSE 已记录到播放至 2.4s（< 3s 极短闪过：准确记录 listened，但规则判中性不扣分）
         tracker.catch_up_before_switch("歌A", "甲", 2.4, "playing", False, 1002.2)
         evs = tracker.on_sample({"status": "playing", "name": "歌B", "singer": "乙", "duration": 200.0,
                                  "progress": 0.0, "volume": 100, "mute": False}, 1002.6)
         pe = [e for e in evs if e["type"] == R.EV_PLAY_END][0]
         self.assertAlmostEqual(pe["listened"], 2.2, delta=0.05)
-        self.assertEqual([s.name for s in R.score_event(pe, cfg)], ["quick_skip"])
+        self.assertEqual(R.score_event(pe, cfg), [])
+
+        # 播放 4.2s（≥ 3s 且 < 15s）主动切走：准确判 quick_skip
+        tracker_q = PlayTracker(cfg, resolver=lambda t, s: (f"t:{t}", None))
+        tracker_q.on_sample({"status": "playing", "name": "歌C", "singer": "丙", "duration": 200.0,
+                             "progress": 0.2, "volume": 100, "mute": False}, 1100.0)
+        tracker_q.catch_up_before_switch("歌C", "丙", 4.4, "playing", False, 1104.2)
+        evs_q = tracker_q.on_sample({"status": "playing", "name": "歌D", "singer": "丁", "duration": 200.0,
+                                     "progress": 0.0, "volume": 100, "mute": False}, 1104.6)
+        pe_q = [e for e in evs_q if e["type"] == R.EV_PLAY_END][0]
+        self.assertAlmostEqual(pe_q["listened"], 4.2, delta=0.05)
+        self.assertEqual([s.name for s in R.score_event(pe_q, cfg)], ["quick_skip"])
 
         # 暂停态曲目调用 catch_up_before_switch 绝不记收听，也不误判为快切
         tracker2 = PlayTracker(cfg, resolver=lambda t, s: (f"t:{t}", None))

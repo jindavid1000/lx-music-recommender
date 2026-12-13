@@ -203,11 +203,15 @@ class ConfigCompleteness(unittest.TestCase):
         th = cfg.get("signals.thresholds")
         for key in ("complete_ratio", "complete_min_seconds", "effective_min_ratio", "shallow_min_ratio",
                     "mid_switch_min_seconds", "mid_switch_max_seconds", "quick_skip_seconds", "quick_skip_ratio",
-                    "loop_consecutive_plays", "seek_back_seconds", "long_pause_minutes"):
+                    "flash_skip_seconds", "burst_skip_window_seconds", "burst_skip_min_count",
+                    "source_error_skip_window_seconds", "loop_consecutive_plays", "seek_back_seconds",
+                    "long_pause_minutes"):
             self.assertIn(key, th, f"阈值 {key} 缺少配置")
         self.assertEqual(cfg.get("session.gap_minutes"), 30)
         self.assertEqual(cfg.get("session.half_life_days"), 30)
-        self.assertEqual(cfg.get("session.exclusion.hard_skip_count"), 3)
+        self.assertEqual(cfg.get("session.exclusion.soft_skip_count"), 3)
+        self.assertEqual(cfg.get("session.exclusion.dislike_hard"), True)
+        self.assertEqual(cfg.get("session.exclusion.soft_ttl_days"), 7)
 
     def test_defaults_match_the_spec_table(self):
         w = Config.load().get("signals.weights")

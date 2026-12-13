@@ -283,7 +283,7 @@ async function feedbackNowPlaying(type) {
   if (!state.npTrackId) return;
   try {
     await api("POST", "/api/feedback", { track_id: state.npTrackId, type });
-    showNote(`已标记《${state.npTitle}》为${type === "like" ? "喜欢" : "不喜欢（软排除）"}`, "ok");
+    showNote(`已标记《${state.npTitle}》为${type === "like" ? "喜欢" : "不喜欢（硬排除）"}`, "ok");
     await Promise.all([loadPrefs(), syncQueueFromServer(true)]);
   } catch (e) { showNote(e.message, "bad"); }
 }
@@ -379,7 +379,7 @@ function renderAutoDJ(dj) {
     <div class="nextup-ops">
       <button class="sm" onclick="autodjAction('reroll')" title="跳过当前队首并顺延到队列下一首">跳过 / 换一首</button>
       <button class="sm primary" onclick="autodjAction('play_now')" title="立即在洛雪切到这首歌并前进队列">▶ 立即播放</button>
-      <button class="sm danger" onclick="autodjAction('dislike')" title="标记不想听（软排除），移出队列并顺延下一首">✕ 不想听</button>
+      <button class="sm danger" onclick="autodjAction('dislike')" title="标记不想听（硬排除），移出队列并顺延下一首">✕ 不想听</button>
     </div>
   `;
 }
@@ -538,7 +538,7 @@ function renderRecs() {
           <button class="sm" onclick="skipRecAt(${idx})" title="跳过当前队首，顺延到下一首">跳过</button>
           <button class="sm" onclick="similarRecAt(${idx})" title="以这首歌为种子生成相似连播队列">找相似</button>
           <button class="sm" onclick="fbRecAt(${idx},'like')" title="喜欢">♥</button>
-          <button class="sm danger" onclick="dislikeRecAt(${idx})" title="不喜欢（软排除，移出队列并顺延）">✕</button>
+          <button class="sm danger" onclick="dislikeRecAt(${idx})" title="不喜欢（硬排除，移出队列并顺延）">✕</button>
           <button class="sm" onclick="seedRecAt(${idx})" title="加入多种子">+ 种子</button>
         `
       : `
@@ -547,7 +547,7 @@ function renderRecs() {
           <button class="sm" onclick="pushOneAt(${idx})" title="手动加入洛雪稍后播放队列">+ 稍后</button>
           <button class="sm" onclick="similarRecAt(${idx})" title="以这首歌为种子生成相似连播队列">找相似</button>
           <button class="sm" onclick="fbRecAt(${idx},'like')" title="喜欢">♥</button>
-          <button class="sm danger" onclick="dislikeRecAt(${idx})" title="不喜欢（软排除，立即移出队列并顺延）">✕</button>
+          <button class="sm danger" onclick="dislikeRecAt(${idx})" title="不喜欢（硬排除，立即移出队列并顺延）">✕</button>
           <button class="sm" onclick="seedRecAt(${idx})" title="加入多种子">+ 种子</button>
         `;
 
@@ -607,7 +607,7 @@ async function fbRecAt(idx, type) {
   if (!x) return;
   try {
     await api("POST", "/api/feedback", { track_id: x.track_id, type });
-    showNote(`已反馈《${x.title}》：${type === "like" ? "喜欢" : "不喜欢（软排除）"}`, "ok");
+    showNote(`已反馈《${x.title}》：${type === "like" ? "喜欢" : "不喜欢（硬排除）"}`, "ok");
     await Promise.all([loadPrefs(), syncQueueFromServer(true)]);
   } catch (e) { showNote(e.message, "bad"); }
 }
@@ -746,10 +746,10 @@ const SIGNAL_META = {
   loop:             { label: "↻ 单曲重播",   cls: "purple",  tip: "单曲循环或连续重播（+4.0 起）" },
   seek_back:        { label: "↺ 回听片段",   cls: "accent",  tip: "拉进度条回退 ≥ 10 秒重听（+2.0）" },
   manual_play:      { label: "▶ 主动点播",   cls: "accent",  tip: "主动发起的立即播放（+4.0）" },
-  mid_switch:       { label: "⏭ 中途切歌",   cls: "warn",    tip: "听 15–60 秒后切走（-0.5，软排除）" },
-  quick_skip:       { label: "⚡ 快切跳过",   cls: "warn",    tip: "不足 15 秒或不足 10% 切走（-1.0，软排除，3 次硬排除）" },
+  mid_switch:       { label: "⏭ 中途切歌",   cls: "warn",    tip: "听 15–60 秒后切走（单次/曲库曲仅短期冷却；库外曲跨会话 ≥ 3 次才软排除）" },
+  quick_skip:       { label: "⚡ 快切跳过",   cls: "warn",    tip: "主动快切（单次与翻歌连切仅冷却或过滤；库外曲跨会话 ≥ 3 次才软排除）" },
   unlike:           { label: "♡ 取消收藏",   cls: "warn",    tip: "取消红心收藏（-3.0）" },
-  dislike:          { label: "✕ 不喜欢",     cls: "bad",     tip: "显式不喜欢（-6.0，软排除）" },
+  dislike:          { label: "✕ 不喜欢",     cls: "bad",     tip: "显式不喜欢（-6.0，立即硬排除，可随时撤销）" },
 };
 const SIGNAL_ORDER = [
   "like", "playlist_add", "listen_complete", "listen_effective", "listen_shallow",
@@ -794,18 +794,39 @@ async function loadPrefs() {
       <div class="muted" style="margin-top:6px">每次完播、半听、快切、回听、红心收藏与新增歌单都会实时更新口味权重与统一推荐队列。</div>
     `;
 
-    document.getElementById("excl-count").textContent = `${excl.length} 首`;
-    document.getElementById("excl-body").innerHTML = excl.length
-      ? excl.map((x) => `
-          <div class="excl-row">
-            <div>
-              <span class="tag ${x.hard ? "warn" : "neutral"}">${x.hard ? "硬排除" : "软排除"}</span>
-              <span>${esc(x.name)}</span>
-              <span class="muted">${x.disliked ? "不喜欢" : `跳过 ${x.skip_count} 次`}</span>
-            </div>
-            <button class="sm" onclick='revokeTrack(${JSON.stringify(x.track_id)})'>撤销</button>
-          </div>`).join("")
-      : '<div class="muted">暂无排除歌曲</div>';
+    const hardList = excl.filter((x) => x.hard);
+    const softList = excl.filter((x) => !x.hard);
+    document.getElementById("excl-count").textContent = excl.length
+      ? `硬 ${hardList.length} · 软 ${softList.length}`
+      : "0 首";
+    const clearSoftBtn = document.getElementById("clear-soft-btn");
+    if (clearSoftBtn) {
+      clearSoftBtn.style.display = softList.length ? "" : "none";
+    }
+    const renderExclRow = (x) => `
+      <div class="excl-row">
+        <div>
+          <span class="tag ${x.hard ? "bad" : "warn"}">${x.hard ? "硬排除" : "软排除"}</span>
+          <span>${esc(x.name)}</span>
+          <span class="muted">${x.disliked ? "明确不喜欢" : `跨会话跳过 ${x.skip_count} 次`}</span>
+        </div>
+        <button class="sm" onclick='revokeTrack(${JSON.stringify(x.track_id)})'>撤销</button>
+      </div>`;
+    const parts = [];
+    if (hardList.length) {
+      parts.push(`<div class="excl-group-title">明确不喜欢（硬排除 · ${hardList.length} 首）</div>`);
+      parts.push(hardList.map(renderExclRow).join(""));
+    }
+    if (softList.length) {
+      parts.push(`<div class="excl-group-title">多次跳过暂避（软排除 · ${softList.length} 首）</div>`);
+      parts.push(softList.map(renderExclRow).join(""));
+    }
+    const cooldownNote = p.cooldown_count
+      ? `<div class="muted" style="margin-top:6px">另有 ${p.cooldown_count} 首处于短期冷却（约 2 小时内暂不重推，未进排除）</div>`
+      : "";
+    document.getElementById("excl-body").innerHTML = parts.length
+      ? `${parts.join("")}${cooldownNote}`
+      : `<div class="muted">暂无排除歌曲</div>${cooldownNote}`;
   } catch (_e) {}
 }
 
@@ -813,6 +834,15 @@ async function revokeTrack(trackId) {
   try {
     await api("POST", "/api/revoke", { track_id: trackId });
     showNote("已撤销排除并持久化写入本地事件库。", "ok");
+    await Promise.all([loadPrefs(), syncQueueFromServer(false)]);
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function clearSoftExclusions() {
+  try {
+    const res = await api("POST", "/api/revoke-soft", {});
+    const n = Number((res && res.cleared) || 0);
+    showNote(`已一键清空 ${n} 首软排除（保留明确「不喜欢」硬排除）并持久化写入事件库。`, "ok");
     await Promise.all([loadPrefs(), syncQueueFromServer(false)]);
   } catch (e) { showNote(e.message, "bad"); }
 }

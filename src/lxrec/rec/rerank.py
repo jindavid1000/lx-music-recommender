@@ -48,18 +48,26 @@ class RecContext:
     hard_excluded: Set[str] = field(default_factory=set)
     recent_plays: Dict[str, float] = field(default_factory=dict)   # track_id -> 上次播放时间
     impressions: Dict[str, float] = field(default_factory=dict)    # track_id -> 曝光次数
+    skip_cooldown: Dict[str, float] = field(default_factory=dict)  # track_id -> 短期跳过冷却降权（0~1）
 
     @classmethod
     def from_pref(cls, pref, cfg: Config, now: float) -> "RecContext":
         hard = set()
         soft = {}
-        for tid in list(pref.exclusion.skip_count) + list(pref.exclusion.dislike_ts):     # 被跳过过，或标记过不喜欢
+        cooldown = {}
+        for tid in sorted(set(pref.exclusion.skip_count) | set(pref.exclusion.dislike_ts)):
             if pref.is_excluded(tid, now):
                 hard.add(tid)
             else:
                 p = pref.soft_penalty(tid, now)
                 if p > 0:
                     soft[tid] = p
+        for tid in sorted(pref.exclusion.cooldown_ts):
+            if tid in hard or tid in soft:
+                continue
+            cp = pref.cooldown_penalty(tid, now)
+            if cp > 0:
+                cooldown[tid] = cp
         recent = {}
         horizon = float(cfg.get("rec.recent_play_penalty_days", 7)) * 86400
         for ev in pref.events:
@@ -77,7 +85,7 @@ class RecContext:
                  else (float(rec.get("count", 0)) if fresh(float(rec.get("ts", 0.0))) else 0.0))
             if n > 0:
                 impressions[tid] = float(n)
-        return cls(soft, hard, recent, impressions)
+        return cls(soft, hard, recent, impressions, cooldown)
 
     @classmethod
     def empty(cls) -> "RecContext":
@@ -86,7 +94,7 @@ class RecContext:
 
 def apply_context(catalog: Catalog, scores: Dict[str, float], ctx: RecContext, cfg: Config,
                   now: float, exclude: Iterable[str] = ()) -> Dict[str, float]:
-    """负反馈降权、最近听过降权、曝光未播微调；硬排除与指定排除直接剔除。"""
+    """负反馈/短期冷却降权、最近听过降权、曝光未播微调；硬排除与指定排除直接剔除。"""
     banned = set(ctx.hard_excluded) | set(exclude)
     recent_w = float(cfg.get("rec.recent_play_penalty", 0.5))
     # 曝光未播：需求里的权重（impression_not_played）标明它是“弱负、仅用于排序微调”；实际强度由 rec.impression_floor / impression_tolerance 控制
@@ -97,7 +105,7 @@ def apply_context(catalog: Catalog, scores: Dict[str, float], ctx: RecContext, c
         if tid in banned or not catalog.get(tid):
             continue
         value = score
-        penalty = ctx.soft_penalty.get(tid, 0.0)
+        penalty = max(ctx.soft_penalty.get(tid, 0.0), ctx.skip_cooldown.get(tid, 0.0))
         if penalty > 0:
             value *= (1.0 - penalty)
         if tid in ctx.recent_plays:

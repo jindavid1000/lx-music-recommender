@@ -45,8 +45,14 @@ class ListenSignals(unittest.TestCase):
     def test_quick_skip_by_ratio(self):             # ratio < 0.10 → -1（哪怕听了 40s）
         self.assertEqual(names(record(40, duration=1000)), ["quick_skip"])
 
-    def test_quick_skip_not_in_loop(self):          # 开了循环就不算快速跳过
+    def test_quick_skip_not_in_loop(self):          # 开了循环就不算快速跳过或中途切走
         self.assertEqual(names(record(8, loop=True)), [])
+        self.assertNotIn("mid_switch", names(record(50, duration=250, loop=True)))
+
+    def test_flash_skip_under_3s_is_neutral(self):  # < 3s 极短闪过/误触：中性，零负分
+        self.assertEqual(names(record(0.6)), [])
+        self.assertEqual(names(record(2.5)), [])
+        self.assertEqual(names(record(3.0)), ["quick_skip"])
 
     def test_short_song_needs_30s(self):            # 25s 的歌听完也只算“有效收听”
         self.assertEqual(names(record(25, duration=25, end="ended")), ["listen_effective"])
@@ -123,6 +129,35 @@ class NoiseFilter(unittest.TestCase):
     def test_stutter_time_is_not_listening(self):
         self.assertEqual(names(record(40, wall=130, noise=["stutter"])), ["listen_shallow"])
 
+    def test_detect_burst_skip_chains_rapid_switches_including_flash(self):
+        """连切翻歌（30s 窗口内连续 ≥ 2 首快速切走，含尾部 <3s 闪过）整组判为中性 burst_skip。"""
+        cfg = Config.load()
+        evs = [
+            R.PlayRecord(play_id="b1", track_id="t1", duration=205, listened=6.15, wall=12.0, end_reason="next", ts=1000.0).to_event(),
+            R.PlayRecord(play_id="b2", track_id="t2", duration=210, listened=2.76, wall=2.76, end_reason="next", ts=1003.1).to_event(),
+            R.PlayRecord(play_id="b3", track_id="t3", duration=213, listened=2.25, wall=2.25, end_reason="next", ts=1007.2).to_event(),
+            # 超过 30s 后的单次独立快切：不算连切翻歌
+            R.PlayRecord(play_id="solo", track_id="t4", duration=200, listened=8.0, wall=8.0, end_reason="next", ts=1060.0).to_event(),
+        ]
+        filtered = R.detect_filtered_skips(evs, cfg)
+        self.assertEqual(filtered.get("b1:play_end"), "burst_skip")
+        self.assertEqual(filtered.get("b2:play_end"), "burst_skip")
+        self.assertEqual(filtered.get("b3:play_end"), "burst_skip")
+        self.assertNotIn("solo:play_end", filtered)
+
+    def test_detect_source_error_adjacent_skip(self):
+        """切走前 20s 内该曲曾报 source_error → 识别为播放故障跳走（中性），超出窗口才正常计跳过。"""
+        cfg = Config.load()
+        evs = [
+            {"event_id": "err1", "type": R.EV_SOURCE_ERROR, "track_id": "t1", "ts": 100.0},
+            R.PlayRecord(play_id="p_err", track_id="t1", duration=230, listened=11.0, wall=11.0, end_reason="next", ts=113.0).to_event(),
+            {"event_id": "err2", "type": R.EV_SOURCE_ERROR, "track_id": "t2", "ts": 200.0},
+            R.PlayRecord(play_id="p_late", track_id="t2", duration=230, listened=11.0, wall=11.0, end_reason="next", ts=240.0).to_event(),
+        ]
+        filtered = R.detect_filtered_skips(evs, cfg)
+        self.assertEqual(filtered.get("p_err:play_end"), "source_error_skip")
+        self.assertNotIn("p_late:play_end", filtered)
+
 
 class ZeroWeightDisables(unittest.TestCase):
     def test_zero_weight_signal_has_no_effect_including_exclusion(self):
@@ -132,15 +167,17 @@ class ZeroWeightDisables(unittest.TestCase):
         base = Config.load()
         full = base
         strict = base.override("signals.weights", {**base.get("signals.weights"), "quick_skip": 0.0})
-        catalog = Catalog({"t1": Track(id="t1", title="a", artist_id="ar", artist_name="A")})
-        # 同一首歌被快速跳过 3 次
-        events = [R.PlayRecord(play_id=f"p{i}", track_id="t1", duration=200, listened=5, ts=i).to_event()
+        catalog = Catalog({"t1": Track(id="t1", title="a", artist_id="ar", artist_name="A", origin="discover")})
+        # 同一首库外歌跨 3 个不同会话（间隔 1 小时）被快速跳过 3 次
+        events = [R.PlayRecord(play_id=f"p{i}", track_id="t1", duration=200, listened=5, wall=5, ts=i * 3600).to_event()
                   for i in range(3)]
         on, off = PreferenceModel(catalog, full), PreferenceModel(catalog, strict)
-        on.apply(events)
-        off.apply(events)
-        self.assertEqual(on.exclusion.skip_count.get("t1"), 3)       # 开启：跳过 3 次
+        on.apply(events, now=3 * 3600)
+        off.apply(events, now=3 * 3600)
+        self.assertEqual(on.exclusion.skip_count.get("t1"), 3)       # 开启：跨会话跳过 3 次并进软排除
+        self.assertGreater(on.soft_penalty("t1", 3 * 3600), 0.0)
         self.assertEqual(off.exclusion.skip_count.get("t1"), None)    # 关闭：完全不计，也不进排除
+        self.assertEqual(off.soft_penalty("t1", 3 * 3600), 0.0)
 
 
 if __name__ == "__main__":

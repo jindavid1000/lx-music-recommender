@@ -282,8 +282,8 @@ class LocalServer(unittest.TestCase):
         self.assertIn("还没有任何播放行为", payload["note"])
         self.assertTrue(payload["items"])
 
-    def test_served_lists_record_impressions_and_dislike_soft_excludes(self):
-        """回归 1：种子相似推荐曾不带用户上下文——标记“不喜欢”的歌照样出现（需求：不喜欢 → 软排除）。
+    def test_served_lists_record_impressions_and_dislike_hard_excludes(self):
+        """回归 1：种子相似推荐曾不带用户上下文——标记“不喜欢”的歌照样出现（显式不喜欢 → 立即硬排除，可撤销）。
         回归 2：真实模式下从来没有人写“曝光未播”事件，展示过的歌从不降权。"""
         app, seed, _ = make_app()                                          # 干净的服务对象
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(app))
@@ -308,10 +308,10 @@ class LocalServer(unittest.TestCase):
         self.assertEqual(app.processor.pref.signal_counts.get("impression"), 10)     # 每次下发列表都是一次曝光
         ctx = RecContext.from_pref(app.processor.pref, app.cfg, time.time())
         self.assertEqual(ctx.impressions, {tid: 1.0 for tid in served})               # 展示过、还没播
-        soft = float(app.cfg.get("session.exclusion.soft_penalty"))
-        self.assertEqual((ctx.soft_penalty, ctx.hard_excluded), ({victim: soft}, set()))   # 不喜欢 = 软排除（降权，可撤销）
+        self.assertEqual((ctx.soft_penalty, ctx.hard_excluded), ({}, {victim}))       # 显式不喜欢 = 立即硬排除（可撤销）
         listed = {row["track_id"]: row for row in prefs["excluded"]}
-        self.assertEqual((listed[victim]["disliked"], listed[victim]["hard"]), (True, False))
+        self.assertEqual((listed[victim]["disliked"], listed[victim]["hard"], listed[victim]["level"]),
+                         (True, True, "hard"))
 
     def test_feedback_updates_preferences(self):
         _status, before = self.get_json("/api/preferences")

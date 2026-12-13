@@ -41,6 +41,10 @@
       "mid_switch_max_seconds": 60,
       "quick_skip_seconds": 15,
       "quick_skip_ratio": 0.10,
+      "flash_skip_seconds": 3.0,
+      "burst_skip_window_seconds": 30.0,
+      "burst_skip_min_count": 2,
+      "source_error_skip_window_seconds": 20.0,
       "loop_consecutive_plays": 2,
       "seek_back_seconds": 10,
       "seek_back_max_per_play": 1,
@@ -61,9 +65,17 @@
       "genre": 60.0
     },
     "exclusion": {
-      "hard_skip_count": 3,
+      "soft_skip_count": 3,
+      "hard_skip_count": 0,
+      "dislike_hard": true,
+      "skip_min_gap_minutes": 30,
+      "skip_cooldown_hours": 2,
+      "skip_cooldown_penalty": 0.6,
+      "skip_negative_min_count": 3,
+      "protect_library_tracks": true,
+      "protect_positive_tracks": true,
       "soft_penalty": 0.5,
-      "soft_ttl_days": 30,
+      "soft_ttl_days": 7,
       "hard_ttl_days": 90
     },
     "context_session_weight": 0.3

@@ -241,6 +241,7 @@ button.pin-btn:hover { background: var(--accent-soft); }
 .tag.lib { background: var(--ok-soft); color: var(--ok); }
 .tag.neutral { background: var(--card); border: 1px solid var(--border); color: var(--muted); }
 .tag.warn { background: var(--warn-soft); color: var(--warn); }
+.tag.bad { background: var(--bad-soft); color: var(--bad); }
 
 /* Catalog browser */
 .browser-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
@@ -280,6 +281,13 @@ button.pin-btn:hover { background: var(--accent-soft); }
   border: 1px solid var(--border); margin: 8px 0; font-size: 12.5px;
 }
 .action-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.excl-head-actions { display: flex; align-items: center; gap: 8px; }
+.excl-hint { margin: 2px 0 8px; line-height: 1.45; }
+.excl-group-title {
+  font-size: 12px; font-weight: 600; color: var(--muted);
+  margin: 8px 0 4px;
+}
+.excl-group-title:first-child { margin-top: 2px; }
 .excl-row {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 5px 0; border-bottom: 1px dashed var(--border); font-size: 12.5px;

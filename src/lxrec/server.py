@@ -595,6 +595,17 @@ class App:
         ev = explicit_event(EV_REVOKE_EXCLUSION, tid, time.time(), "default", "manual", "dashboard_revoke", None)
         self.ingest([ev])
 
+    def revoke_soft_exclusions(self) -> int:
+        """持久化一键清空所有软排除（仅清除多次跳过产生的软排除，保留明确「不喜欢」硬排除）。"""
+        now = time.time()
+        with self.lock:
+            ref_now = max(now, float(self.processor.pref.last_ts or 0.0))
+            cleared = sum(1 for row in self.processor.pref.active_exclusions(ref_now) if not row["hard"])
+        ev = explicit_event(EV_REVOKE_EXCLUSION, "", ref_now, "default", "manual", "dashboard_revoke_soft", None)
+        ev["scope"] = "soft"
+        self.ingest([ev])
+        return cleared
+
     def ingest(self, events: List[Dict[str, Any]]) -> Dict[str, int]:
         with self.lock:
             self._backfill_metadata(events)
@@ -1343,19 +1354,24 @@ class App:
     def preferences(self) -> Dict[str, Any]:
         with self.lock:
             pref = self.processor.pref
-            summary = pref.summary()
+            now = max(time.time(), float(pref.last_ts or 0.0))
+            summary = pref.summary(now=now)
             summary["sessions"] = self.processor.sessions()
+            active = pref.active_exclusions(now)
             summary["excluded"] = [
-                {"track_id": tid, "name": (self.catalog.get(tid).label if self.catalog.get(tid) else tid),
-                 "skip_count": count, "disliked": tid in pref.exclusion.dislike_ts,
-                 "hard": pref.is_excluded(tid, time.time())}
-                for tid, count in sorted(pref.exclusion.skip_count.items(), key=lambda kv: -kv[1])]
-            shown = {row["track_id"] for row in summary["excluded"]}
-            for tid in pref.exclusion.dislike_ts:
-                if tid not in shown:
-                    track = self.catalog.get(tid)
-                    summary["excluded"].append({"track_id": tid, "name": track.label if track else tid, "skip_count": 0,
-                                                "disliked": True, "hard": pref.is_excluded(tid, time.time())})
+                {
+                    "track_id": row["track_id"],
+                    "name": (self.catalog.get(row["track_id"]).label if self.catalog.get(row["track_id"]) else row["track_id"]),
+                    "skip_count": row["skip_count"],
+                    "disliked": row["disliked"],
+                    "hard": row["hard"],
+                    "level": row["level"],
+                    "reason": row["reason"],
+                }
+                for row in active
+            ]
+            summary["hard_excluded_count"] = sum(1 for row in summary["excluded"] if row["hard"])
+            summary["soft_excluded_count"] = sum(1 for row in summary["excluded"] if not row["hard"])
             summary.pop("soft_excluded", None)
             return summary
 
@@ -1590,8 +1606,14 @@ def make_handler(app: App):
                     app.ingest([explicit_event(etype, track_id, time.time(), "default", "manual", "dashboard", None)])
                     return self._send(200, {"ok": True})
                 if path == "/api/revoke":
+                    if str(body.get("scope") or "").strip().lower() == "soft":
+                        cleared = app.revoke_soft_exclusions()
+                        return self._send(200, {"ok": True, "cleared": cleared})
                     app.revoke_exclusion(str(body.get("track_id") or ""))
                     return self._send(200, {"ok": True})
+                if path == "/api/revoke-soft":
+                    cleared = app.revoke_soft_exclusions()
+                    return self._send(200, {"ok": True, "cleared": cleared})
                 if path == "/api/noise":
                     kind = str(body.get("kind") or "")
                     if kind not in NOISE_KINDS:

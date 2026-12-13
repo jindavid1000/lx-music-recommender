@@ -21,6 +21,7 @@ from lxrec.config import Config  # noqa: E402
 from lxrec.lx import discover, enrich, library, pusher, service, watchers  # noqa: E402
 from lxrec.rec.engine import Engine  # noqa: E402
 from lxrec.rec.fusion import fuse, minmax_unit  # noqa: E402
+from lxrec.signals import rules as R  # noqa: E402
 from lxrec.signals.collector import Collector, PlayTracker  # noqa: E402
 
 
@@ -90,6 +91,114 @@ class Phase1BlockingFixes(unittest.TestCase):
                 self.assertEqual([x["track_id"] for x in app2.preferences()["excluded"]], ["t1"])
             finally:
                 app2.store.close()
+
+    def test_revoke_soft_endpoints_persist_across_rebuild_and_restart(self):
+        """一键清空软排除（/api/revoke-soft 与 /api/revoke scope=soft）保留明确不喜欢硬排除且跨重启持久化。"""
+        with tempfile.TemporaryDirectory() as td:
+            cat = Catalog({
+                "t1": Track(id="t1", title="江南", artist_id="a1", artist_name="林俊杰", tags=["华语流行"], origin="library"),
+                "d1": Track(id="d1", title="路人甲", artist_id="a2", artist_name="甲", tags=["华语流行"], origin="discover"),
+                "d2": Track(id="d2", title="路人乙", artist_id="a3", artist_name="乙", tags=["华语流行"], origin="discover"),
+            })
+            cfg, app = _make_real_app(Path(td), cat)
+            now = time.time()
+            # t1 明确不喜欢（硬排除）；d1 与 d2 各自跨 3 个会话跳过（软排除）
+            evs = [
+                {"event_id": "dis1", "type": "dislike", "ts": now - 5 * 3600, "track_id": "t1"},
+                *[R.PlayRecord(play_id=f"d1s{i}", track_id="d1", duration=200, listened=6.0, wall=6.0,
+                               end_reason="next", ts=now - (4 - i) * 3600).to_event() for i in range(3)],
+                *[R.PlayRecord(play_id=f"d2s{i}", track_id="d2", duration=200, listened=6.0, wall=6.0,
+                               end_reason="next", ts=now - (4 - i) * 3600 + 120).to_event() for i in range(3)],
+            ]
+            app.ingest(evs)
+            prefs0 = app.preferences()
+            self.assertEqual((prefs0["hard_excluded_count"], prefs0["soft_excluded_count"]), (1, 2))
+
+            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(app))
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+            def post_json(path, payload):
+                req = Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(payload).encode("utf-8"),
+                              headers={"Content-Type": "application/json"})
+                with urlopen(req, timeout=10) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            try:
+                res1 = post_json("/api/revoke-soft", {})
+                self.assertEqual(res1, {"ok": True, "cleared": 2})
+                prefs1 = app.preferences()
+                self.assertEqual([x["track_id"] for x in prefs1["excluded"]], ["t1"])
+                self.assertEqual((prefs1["hard_excluded_count"], prefs1["soft_excluded_count"]), (1, 0))
+
+                # 之后 d1 再次跨 3 会话跳过重新进入软排除，再用 /api/revoke {scope:"soft"} 清空
+                app.ingest([
+                    R.PlayRecord(play_id=f"d1r{i}", track_id="d1", duration=200, listened=6.0, wall=6.0,
+                                 end_reason="next", ts=now + (i + 1) * 3600).to_event() for i in range(3)
+                ])
+                self.assertEqual(app.preferences()["soft_excluded_count"], 1)
+                res2 = post_json("/api/revoke", {"scope": "soft"})
+                self.assertEqual(res2, {"ok": True, "cleared": 1})
+                self.assertEqual([x["track_id"] for x in app.preferences()["excluded"]], ["t1"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                app.store.close()
+
+            # 重启从同一 SQLite 回放：软排除仍保持清空，明确不喜欢硬排除仍生效
+            app2 = server.App(cfg, demo=False)
+            try:
+                prefs2 = app2.preferences()
+                self.assertEqual([x["track_id"] for x in prefs2["excluded"]], ["t1"])
+                self.assertEqual((prefs2["hard_excluded_count"], prefs2["soft_excluded_count"]), (1, 0))
+            finally:
+                app2.store.close()
+
+    def test_real_world_skip_replay_does_not_mis_exclude_loved_tracks_or_negate_artists(self):
+        """回归线上真实场景：连切翻歌、音源报错跳走、曲库歌/已收藏歌单次跳过回放后零误拉黑、零负分歌手/流派。"""
+        with tempfile.TemporaryDirectory() as td:
+            cat = Catalog({
+                "x:十年|陈奕迅": Track(id="x:十年|陈奕迅", title="十年", artist_id="a:cyx", artist_name="陈奕迅",
+                                   genre="华语流行", subgenre="港乐粤语抒情", tags=["粤语"], origin="library"),
+                "x:没有泪点|葛东琪": Track(id="x:没有泪点|葛东琪", title="没有泪点", artist_id="a:gdq", artist_name="葛东琪",
+                                     genre="华语流行", subgenre="华语独立与氛围", tags=["独立"], origin="library"),
+                "x:爱爱爱|方大同": Track(id="x:爱爱爱|方大同", title="爱爱爱", artist_id="a:fdt", artist_name="方大同",
+                                    genre="华语流行", subgenre="华语R&B灵魂", tags=["R&B"], origin="library"),
+                "x:不为谁而作的歌|林俊杰": Track(id="x:不为谁而作的歌|林俊杰", title="不为谁而作的歌", artist_id="a:jj", artist_name="林俊杰",
+                                        genre="华语流行", subgenre="00年代华语抒情", tags=["抒情"], origin="library"),
+                "x:deadman|蔡徐坤": Track(id="x:deadman|蔡徐坤", title="Deadman", artist_id="a:cxk", artist_name="蔡徐坤",
+                                        genre="华语流行", subgenre="华语R&B灵魂", tags=["R&B"], origin="library"),
+                "d:交换余生|林俊杰": Track(id="d:交换余生|林俊杰", title="交换余生", artist_id="a:jj", artist_name="林俊杰",
+                                      genre="华语流行", subgenre="00年代华语抒情", tags=["抒情"], origin="discover"),
+            })
+            cfg, app = _make_real_app(Path(td), cat)
+            now = time.time()
+            try:
+                app.ingest([
+                    # 3 首连切翻歌（含首曲 6.15s 与后续 <3s 闪过）
+                    R.PlayRecord(play_id="b1", track_id="x:十年|陈奕迅", duration=205, listened=6.15, wall=12.2,
+                                 end_reason="next", ts=now - 600).to_event(),
+                    R.PlayRecord(play_id="b2", track_id="x:没有泪点|葛东琪", duration=210, listened=2.76, wall=2.76,
+                                 end_reason="next", ts=now - 597).to_event(),
+                    R.PlayRecord(play_id="b3", track_id="x:爱爱爱|方大同", duration=213, listened=2.25, wall=2.25,
+                                 end_reason="next", ts=now - 593).to_event(),
+                    # 伴随 source_error 的 0.63s 故障跳走
+                    {"event_id": "err1", "type": R.EV_SOURCE_ERROR, "track_id": "x:不为谁而作的歌|林俊杰", "ts": now - 405},
+                    R.PlayRecord(play_id="e1", track_id="x:不为谁而作的歌|林俊杰", duration=265, listened=0.63, wall=0.63,
+                                 end_reason="next", ts=now - 400).to_event(),
+                    # 曲库歌中途切走
+                    R.PlayRecord(play_id="m1", track_id="x:deadman|蔡徐坤", duration=235, listened=45.8, wall=70.3,
+                                 end_reason="next", ts=now - 200).to_event(),
+                    # 库外歌单次偶发跳过
+                    R.PlayRecord(play_id="d1", track_id="d:交换余生|林俊杰", duration=276, listened=6.13, wall=6.13,
+                                 end_reason="next", ts=now - 60).to_event(),
+                ])
+                prefs = app.preferences()
+                self.assertEqual(prefs["excluded"], [])
+                self.assertTrue(all(score >= 0.0 for _name, score in prefs["top_artists"]))
+                self.assertTrue(all(score >= 0.0 for _name, score in prefs["top_subgenres"]))
+            finally:
+                app.store.close()
 
     def test_wal_safe_read_db_and_import_library_with_path_and_temp_filter(self):
         """回归：read_db 曾用 immutable=1 漏读 WAL 最新行；App.import_library(db=...) 曾缺 Path 导入报 NameError。"""
