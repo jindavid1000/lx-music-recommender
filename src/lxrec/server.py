@@ -15,7 +15,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .catalog import Catalog, Track, normalize_key
@@ -27,7 +27,15 @@ from .lx.library import find_lx_db, import_library, load_rows
 from .lx.watchers import IdleWatcher, LibrarySyncWatcher
 from .rec.audio_layer import feature_map, hash_tags
 from .rec.engine import Engine
-from .rec.rerank import RecContext, Recommendation
+from .rec.rerank import (
+    MIX_PRESETS,
+    MixProfile,
+    RecContext,
+    Recommendation,
+    familiar_artists_from,
+    is_new_artist_track,
+    summarize_mix,
+)
 from .signals.collector import Collector, PlayTracker
 from .signals.pipeline import SignalProcessor
 from .signals.rules import (END_ERROR, EV_DISLIKE, EV_IMPRESSION, EV_LIKE, EV_PLAYLIST_ADD, EV_PLAY_END,
@@ -36,6 +44,7 @@ from .signals.store import EventStore
 from .web import INDEX_HTML, load_dashboard_html
 
 MAX_N = 50
+MIX_STATE_KEY = "mix"
 NOISE_KINDS = ("unfocused", "headphones_off")
 FEEDBACK_TYPES = {"like": EV_LIKE, "unlike": EV_UNLIKE, "dislike": EV_DISLIKE, "playlist_add": EV_PLAYLIST_ADD}
 SCOPES = ("mixed", "discover", "library")
@@ -103,12 +112,140 @@ class App:
         self.sync_watcher: Optional[LibrarySyncWatcher] = None
         self.host = str(cfg.get("lx.openapi_host", "127.0.0.1"))
         self.port = int(cfg.get("lx.openapi_port", 23330))
+        self.mix: MixProfile = self._default_mix()
+        self._last_mixed_discover_ratio: float = self.mix.discover_ratio if 0.0 < self.mix.discover_ratio < 1.0 else 0.70
+        self._mix_has_persisted: bool = False
+        self.mix_version: int = 0
+        self._load_mix()
         self.autodj = AutoDJController(self)
         self.rec_queue = self.autodj.queue
+        if not self._mix_has_persisted:
+            if self.autodj.scope == "discover":
+                self.mix = MixProfile(1.0, self.mix.max_per_artist, self.mix.new_artist_ratio, self.mix.explore_ratio)
+            elif self.autodj.scope == "library":
+                self.mix = MixProfile(0.0, self.mix.max_per_artist, self.mix.new_artist_ratio, self.mix.explore_ratio)
         self._listeners: List[Callable[[List[Dict[str, Any]]], None]] = [
             self._health_watch, self._retry_watch, self._radio_watch, self.autodj.on_events, self._notify_events
         ]
         self.startup_seconds = round(time.time() - t0, 3)
+
+    # ---------- 推荐配方（MixProfile）持久化与同步 ----------
+    def _default_mix(self) -> MixProfile:
+        mcfg = self.cfg.get("mix", {}) or {}
+        try:
+            return MixProfile.from_dict(mcfg)
+        except ValueError:
+            return MixProfile.from_preset("balanced")
+
+    def _load_mix(self) -> None:
+        if self.store is None:
+            return
+        try:
+            saved = self.store.load_state(MIX_STATE_KEY)
+        except Exception:                             # noqa: BLE001
+            saved = None
+        if not isinstance(saved, dict):
+            return
+        try:
+            self.mix = MixProfile.from_dict(saved, base=self._default_mix())
+            self._mix_has_persisted = True
+            lm = saved.get("last_mixed_discover_ratio")
+            if lm is not None:
+                val = float(lm)
+                if 0.0 < val < 1.0:
+                    self._last_mixed_discover_ratio = round(val, 3)
+            elif 0.0 < self.mix.discover_ratio < 1.0:
+                self._last_mixed_discover_ratio = self.mix.discover_ratio
+        except (TypeError, ValueError):
+            pass
+
+    def _save_mix(self) -> None:
+        if self.store is None:
+            return
+        payload = {
+            "discover_ratio": self.mix.discover_ratio,
+            "max_per_artist": self.mix.max_per_artist,
+            "new_artist_ratio": self.mix.new_artist_ratio,
+            "explore_ratio": self.mix.explore_ratio,
+            "last_mixed_discover_ratio": self._last_mixed_discover_ratio,
+        }
+        try:
+            self.store.save_state(MIX_STATE_KEY, payload)
+            self._mix_has_persisted = True
+        except Exception as exc:                      # noqa: BLE001
+            self.last_error = f"保存推荐配方失败：{exc}"
+
+    def familiar_artists(self) -> Set[str]:
+        with self.lock:
+            return familiar_artists_from(self.catalog, self.processor.pref)
+
+    def mix_status(self) -> Dict[str, Any]:
+        with self.lock:
+            cur = self.mix.to_dict()
+            ver = self.mix_version
+        return {
+            **cur,
+            "scope": self.autodj.scope,
+            "mix_version": ver,
+            "presets": {k: dict(v) for k, v in MIX_PRESETS.items()},
+        }
+
+    def mix_stats(self, rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        with self.lock:
+            fam = familiar_artists_from(self.catalog, self.processor.pref)
+            return summarize_mix(rows, self.catalog, fam)
+
+    def sync_mix_from_scope(self, scope: str, *, persist: bool = True) -> bool:
+        """与 discover / library / mixed 快捷范围按钮双向同步：discover→100%、library→0%、mixed→恢复自定义比例。"""
+        with self.lock:
+            old = self.mix
+            if scope == "discover":
+                if 0.0 < old.discover_ratio < 1.0:
+                    self._last_mixed_discover_ratio = old.discover_ratio
+                new_ratio = 1.0
+            elif scope == "library":
+                if 0.0 < old.discover_ratio < 1.0:
+                    self._last_mixed_discover_ratio = old.discover_ratio
+                new_ratio = 0.0
+            elif scope == "mixed":
+                new_ratio = (
+                    self._last_mixed_discover_ratio
+                    if (old.discover_ratio <= 0.001 or old.discover_ratio >= 0.999)
+                    else old.discover_ratio
+                )
+            else:
+                return False
+            if abs(new_ratio - old.discover_ratio) <= 1e-4:
+                return False
+            self.mix = MixProfile(new_ratio, old.max_per_artist, old.new_artist_ratio, old.explore_ratio)
+            self.mix_version += 1
+            if persist:
+                self._save_mix()
+            return True
+
+    def update_mix(self, patch: Dict[str, Any], *, persist: bool = True) -> Dict[str, Any]:
+        """更新推荐配方（支持 preset / 部分字段微调 / reset），持久化并立刻刷新统一队列与 SSE。"""
+        if not isinstance(patch, dict):
+            raise ValueError("配方参数必须是 JSON 对象")
+        with self.lock:
+            new_mix = MixProfile.from_dict(patch, base=self.mix)
+            if new_mix.discover_ratio >= 0.999:
+                target_scope = "discover"
+            elif new_mix.discover_ratio <= 0.001:
+                target_scope = "library"
+            else:
+                target_scope = "mixed"
+                self._last_mixed_discover_ratio = new_mix.discover_ratio
+            self.mix = new_mix
+            self.mix_version += 1
+            if persist:
+                self._save_mix()
+        rows = self.autodj.on_mix_updated(target_scope=target_scope, persist=persist)
+        return {
+            **self.mix_status(),
+            "queue_version": self.autodj.queue_version,
+            "mix_stats": self.mix_stats(rows),
+        }
 
     # ---------- 实时流通知 ----------
     def notify_stream(self) -> None:
@@ -930,28 +1067,35 @@ class App:
         pref = self.processor.pref
         ctx = RecContext.from_pref(pref, self.cfg, now)
         rng = random.Random(rng_seed)
+        eff_scope = "mixed" if scope_note else scope
+        mix_kw = {
+            "mix": self.mix,
+            "familiar_artists": familiar_artists_from(self.catalog, pref),
+            "scope": eff_scope,
+            "existing_ids": list(view.get("existing_ids") or ()),
+        }
         if mode == "similar":
             query = self.engine.query_from_tracks(valid_seeds)
-            recs = self.engine.similar_multi(valid_seeds, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude)
+            recs = self.engine.similar_multi(valid_seeds, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude, **mix_kw)
         elif not self._has_taste(pref):
             # 尚无真实听歌偏好：发现池模式优先用用户曲库风格画像作冷启动种子；其次承接当前播放曲目；最后热度兜底
             lib_seeds = [t.id for t in self.catalog.tracks.values() if t.origin != "discover" and t.tags][:12]
             cur_track = self.catalog.get(current_track_id) if current_track_id else None
             if scope == "discover" and lib_seeds and not scope_note:
                 query = self.engine.query_from_tracks(lib_seeds)
-                recs = self.engine.recommend(query, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude)
+                recs = self.engine.recommend(query, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude, **mix_kw)
                 note = "还没有任何播放行为：先按你的洛雪曲库风格推荐发现新歌，听几首后会自动切换为实时个性化。"
             elif cur_track is not None and (cur_track.tags or cur_track.artist_name):
                 query = self.engine.query_from_track(cur_track.id)
-                recs = self.engine.similar(cur_track.id, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude)
+                recs = self.engine.similar(cur_track.id, n=n, ctx=ctx, now=now, rng=rng, exclude=exclude, **mix_kw)
                 note = f"还没有任何播放行为：先承接当前播放《{cur_track.title}》推荐，听几首后会自动切换为实时个性化。"
             else:
-                recs = self.engine.popularity_only(n, ctx=ctx, rng=rng, exclude=exclude, now=now)
+                recs = self.engine.popularity_only(n, ctx=ctx, rng=rng, exclude=exclude, now=now, **mix_kw)
                 query = self.engine.query_from_pref(pref)
                 note = ("还没有任何播放行为：导入的曲库没有热度数据，先按曲库顺序给出；听几首后会自动切换为个性化。"
                         if not self.engine.popularity else "还没有任何播放行为：先按热度给出，听几首后会自动切换为个性化。")
         else:
-            recs = self.engine.personalized(pref, n=n, now=now, rng=rng, exclude=exclude)
+            recs = self.engine.personalized(pref, n=n, now=now, rng=rng, exclude=exclude, **mix_kw)
             query = self.engine.query_from_pref(pref)
         rows = self.engine.explain(query, recs)
         if scope_note:
@@ -972,6 +1116,7 @@ class App:
 
     def _decorate_rows(self, rows: List[Dict[str, Any]]) -> None:
         health = self.source_health_summary()
+        fam = familiar_artists_from(self.catalog, self.processor.pref)
         for row in rows:
             track = self.catalog.get(row["track_id"])
             row["push_url"] = pusher.search_play_url(
@@ -984,6 +1129,7 @@ class App:
             row["playable_sources"] = sources
             row["source_warning"] = (f"音源 {'/'.join(sources)} 近期异常"
                                      if sources and all(health.get(s, {}).get("status") == "bad" for s in sources) else "")
+            row["is_new_artist"] = is_new_artist_track(track, fam)
 
     def build_track_row(self, track_id: str, *, reasons: Optional[List[str]] = None) -> Dict[str, Any]:
         """把任意一首目录歌曲包装成与推荐列表同结构的行（用户「设为下一首」列表外歌曲时用）。"""
@@ -1431,6 +1577,7 @@ class App:
             "sessions": sessions,
             "collecting": self.collector is not None,
             "autodj": self.autodj.status(),
+            "mix": self.mix_status(),
             "radio": {k: v for k, v in self.radio.items() if not k.startswith("_")},
             "retry_stats": dict(self.retry_stats),
             "last_error": self.last_error,
@@ -1521,6 +1668,8 @@ def make_handler(app: App):
                     return self._send(200, app.status())
                 if url.path == "/api/autodj":
                     return self._send(200, app.autodj.status())
+                if url.path == "/api/mix":
+                    return self._send(200, app.mix_status())
                 if url.path == "/api/catalog":
                     q = normalize_key(query.get("q", ""))
                     q_raw = query.get("q", "").strip().lower()
@@ -1597,6 +1746,8 @@ def make_handler(app: App):
                         "next_up_track_id": meta["next_up_track_id"],
                         "prequeued_track_id": meta["prequeued_track_id"],
                         "pinned_track_id": meta["pinned_track_id"],
+                        "mix": app.mix_status(),
+                        "mix_stats": app.mix_stats(rows),
                         "degraded": app.engine.audio.reason if app.engine.audio.degraded else "",
                     })
                 if url.path == "/api/preferences":
@@ -1692,6 +1843,8 @@ def make_handler(app: App):
                         str(body.get("action") or ""),
                         track_id=body.get("track_id"),
                     ))
+                if path == "/api/mix":
+                    return self._send(200, app.update_mix(body))
                 if path == "/api/radio":
                     if not body.get("on", True):
                         return self._send(200, app.radio_stop())

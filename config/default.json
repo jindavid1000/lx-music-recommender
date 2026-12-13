@@ -176,6 +176,13 @@
     "port": 23340,
     "auto_collect": true
   },
+  "mix": {
+    "preset": "balanced",
+    "discover_ratio": 0.70,
+    "max_per_artist": 2,
+    "new_artist_ratio": 0.40,
+    "explore_ratio": 0.20
+  },
   "autodj": {
     "enabled": false,
     "mode": "personalized",

@@ -176,6 +176,9 @@ class RecQueue:
             need = max(0, view["limit"] - (1 if locked is not None else 0))
             if locked is not None:
                 excl_list = list(dict.fromkeys(excl_list + [str(locked["track_id"])]))
+                view["existing_ids"] = [str(locked["track_id"])]
+            else:
+                view["existing_ids"] = []
 
         if need > 0:
             rows, note, scope_excl = self._compute(view, excl_list, need, seed)
@@ -222,6 +225,7 @@ class RecQueue:
                 return changed
             view = self.view()
             existing_ids = [str(r.get("track_id")) for r in self.items]
+            view["existing_ids"] = list(existing_ids)
             excl_all = list(dict.fromkeys(list(excl_set) + existing_ids))
             seed = (self._explore_seed ^ ((self.revision + 1) * 2654435761)) & 0x7FFFFFFF
 

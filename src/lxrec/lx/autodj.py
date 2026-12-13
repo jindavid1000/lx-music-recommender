@@ -160,6 +160,7 @@ class AutoDJController:
         self._context_track_id: Optional[str] = None
         self._queue_taste_version: int = -1
         self._queue_catalog_version: int = -1
+        self._queue_mix_version: int = -1
         self._recent_history: List[str] = []
         self._rerolled_ids: set = set()
         self._dismissed_ids: set = set()
@@ -365,6 +366,7 @@ class AutoDJController:
 
         self._queue_taste_version = self.app.taste_version
         self._queue_catalog_version = self.app.catalog_version
+        self._queue_mix_version = getattr(self.app, "mix_version", 0)
         self._sync_next_up_locked()
         return changed
 
@@ -387,11 +389,12 @@ class AutoDJController:
             changed = self.queue.refill(excl_relax2) or changed
         self._queue_taste_version = self.app.taste_version
         self._queue_catalog_version = self.app.catalog_version
+        self._queue_mix_version = getattr(self.app, "mix_version", 0)
         self._sync_next_up_locked()
         return changed
 
     def _ensure_queue_locked(self, now: float, *, current_tid: Optional[str] = None) -> bool:
-        """确保统一队列已就绪；若口味或曲库版本发生变化则平滑更新（保留锁定队首），否则保持稳定不抖动。"""
+        """确保统一队列已就绪；若口味、曲库或推荐配方版本发生变化则平滑更新（保留锁定队首），否则保持稳定不抖动。"""
         if current_tid is None:
             current_tid = self._current_track_id()
         if not self.queue.is_initialized():
@@ -399,7 +402,8 @@ class AutoDJController:
 
         taste_changed = (self._queue_taste_version != self.app.taste_version)
         catalog_changed = (self._queue_catalog_version != self.app.catalog_version)
-        if taste_changed or catalog_changed:
+        mix_changed = (self._queue_mix_version != getattr(self.app, "mix_version", 0))
+        if taste_changed or catalog_changed or mix_changed:
             return self._rebuild_queue_locked(
                 now, current_tid=current_tid, preserve_prequeued=True, preserve_pinned=True, rotate_explore=False,
             )
@@ -496,6 +500,33 @@ class AutoDJController:
             self.app.notify_stream()
         if self.enabled:
             self._wake.set()
+
+    def on_mix_updated(self, target_scope: Optional[str] = None, *, persist: bool = True) -> List[Dict[str, Any]]:
+        """推荐配方（MixProfile）更新后立刻联动 scope、重建统一队列并推送 SSE（未预排时 Auto-DJ 立即切换新队首）。"""
+        now = time.time()
+        with self._lock:
+            scope_changed = False
+            if target_scope in VALID_SCOPES and target_scope != self.queue.scope:
+                scope_changed = self.queue.set_view(scope=target_scope)
+            self._rerolled_ids.clear()
+            self.queue.unpin()
+            self._rebuild_queue_locked(
+                now,
+                preserve_prequeued=True,
+                preserve_pinned=False,
+                rotate_explore=True,
+                clear_impressions=True,
+            )
+            if scope_changed and persist:
+                self._save_state()
+            preq_id = str(self._active_prequeued_track["track_id"]) if self._active_prequeued_track else None
+            preq_at = self._active_prequeued_track.get("prequeued_at") if self._active_prequeued_track else None
+            snap = self.queue.snapshot(prequeued_id=preq_id, prequeued_at=preq_at, enabled=self.enabled)
+            mix_label = self.app.mix.preset_label if hasattr(self.app, "mix") else "自定义"
+            self.last_action = f"已更新推荐配方（{mix_label}），连播队列已同步刷新"
+            self.last_action_ts = now
+        self.app.notify_stream()
+        return snap["items"]
 
     def on_catalog_updated(self) -> None:
         """曲库同步 / 发现池扩展 / 标签补全后自动刷新统一队列并经 SSE 通知前端。"""
@@ -596,7 +627,10 @@ class AutoDJController:
                 if not existing_valid:
                     raise ValueError("种子相似模式需要先选择至少 1 首种子歌")
 
+            prev_scope = self.queue.scope
             view_changed = self.queue.set_view(mode=mode, scope=scope, seed_ids=cleaned_seeds, limit=limit)
+            if scope is not None and self.queue.scope != prev_scope and hasattr(self.app, "sync_mix_from_scope"):
+                self.app.sync_mix_from_scope(self.queue.scope, persist=persist)
             if view_changed:
                 self._rerolled_ids.clear()
                 self._active_prequeued_track = None
@@ -699,7 +733,10 @@ class AutoDJController:
             if min_played_seconds is not None:
                 self.min_played_seconds = max(3.0, min(60.0, float(min_played_seconds)))
 
+            prev_scope = self.queue.scope
             view_changed = self.queue.set_view(mode=mode, scope=scope, seed_ids=valid_seeds, limit=limit)
+            if scope is not None and self.queue.scope != prev_scope and hasattr(self.app, "sync_mix_from_scope"):
+                self.app.sync_mix_from_scope(self.queue.scope, persist=persist)
             if view_changed:
                 self._rerolled_ids.clear()
                 self._prequeued_for_play_id = None

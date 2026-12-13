@@ -267,6 +267,7 @@ class PreferenceModel:
         self.signal_counts: Counter = Counter()
         self.filtered_skip_counts: Counter = Counter()
         self.impressions: Dict[str, Dict[str, Any]] = {}
+        self.positive_tracks: Set[str] = set()
         self.exclusion = ExclusionState()
         self.loop = LoopState()
         self.last_ts: Optional[float] = None
@@ -419,6 +420,7 @@ class PreferenceModel:
         self.signal_counts = counts
         self.filtered_skip_counts = filtered_counts
         self.impressions = impressions
+        self.positive_tracks = set(liked_tracks | positive_history)
         self._session_cache = fresh
         self.last_ts = max(float(e.get("ts") or 0.0) for e in ordered)
 

@@ -11,6 +11,10 @@ const state = {
   scope: "mixed",
   seeds: [],                // [{id, title, singer}]
   lastBackendSeedSig: null,
+  mix: null,
+  mixStats: null,
+  mixOpen: false,
+  mixDragging: false,
   recs: [],
   browserItems: [],
   browserOrigin: "all",
@@ -448,6 +452,129 @@ async function refreshQueue() {
   }
 }
 
+// ---------- MixProfile (Custom Mix Controls) ----------
+function toggleMixPanel() {
+  state.mixOpen = !state.mixOpen;
+  const panel = document.getElementById("mix-panel");
+  const btn = document.getElementById("mix-toggle-btn");
+  if (panel) panel.style.display = state.mixOpen ? "block" : "none";
+  if (btn) btn.textContent = state.mixOpen ? "收起配方 ▴" : "调配比例 ▾";
+}
+
+function formatMixReadouts(discPct, maxArt, newArtPct, expPct) {
+  const libPct = Math.max(0, 100 - discPct);
+  const elDisc = document.getElementById("mix-val-discover");
+  const elArt = document.getElementById("mix-val-artist");
+  const elNew = document.getElementById("mix-val-newartist");
+  const elExp = document.getElementById("mix-val-explore");
+  if (elDisc) elDisc.textContent = `${discPct}% 新歌 / ${libPct}% 老歌`;
+  if (elArt) elArt.textContent = `≤ ${maxArt} 首`;
+  if (elNew) elNew.textContent = `${newArtPct}%`;
+  if (elExp) elExp.textContent = `${expPct}%`;
+}
+
+function renderMix(mix) {
+  if (!mix) return;
+  state.mix = mix;
+  const discPct = Math.round(Number(mix.discover_ratio ?? 0.7) * 100);
+  const maxArt = Math.max(1, Math.min(5, Math.round(Number(mix.max_per_artist ?? 2))));
+  const newArtPct = Math.round(Number(mix.new_artist_ratio ?? 0.4) * 100);
+  const expPct = Math.round(Number(mix.explore_ratio ?? 0.2) * 100);
+  const preset = mix.preset || "custom";
+  const label = mix.preset_label || (preset === "custom" ? "自定义" : preset);
+
+  const pill = document.getElementById("mix-preset-pill");
+  if (pill) {
+    pill.className = `pill ${preset === "custom" ? "purple" : "accent"}`;
+    pill.textContent = label;
+  }
+  const summary = document.getElementById("mix-summary-text");
+  if (summary) {
+    summary.textContent = `${discPct}%新歌 · 同歌手≤${maxArt} · 陌生歌手${newArtPct}% · 探索${expPct}%`;
+  }
+
+  for (const name of ["balanced", "less_familiar", "fresh", "nostalgia"]) {
+    const btn = document.getElementById(`mix-preset-${name}`);
+    if (btn) btn.classList.toggle("active", preset === name);
+  }
+
+  if (!state.mixDragging) {
+    const sDisc = document.getElementById("mix-slider-discover");
+    const sArt = document.getElementById("mix-slider-artist");
+    const sNew = document.getElementById("mix-slider-newartist");
+    const sExp = document.getElementById("mix-slider-explore");
+    if (sDisc) sDisc.value = String(discPct);
+    if (sArt) sArt.value = String(maxArt);
+    if (sNew) sNew.value = String(newArtPct);
+    if (sExp) sExp.value = String(expPct);
+    formatMixReadouts(discPct, maxArt, newArtPct, expPct);
+  }
+}
+
+function renderMixStats(stats) {
+  const el = document.getElementById("mix-stats-bar");
+  if (!el) return;
+  state.mixStats = stats || null;
+  if (!stats || !stats.total) {
+    el.innerHTML = "";
+    return;
+  }
+  const topNote = stats.max_artist_count
+    ? `（单歌手最高 <b>${stats.max_artist_count}</b> 首${stats.top_artist ? ` · ${esc(stats.top_artist)}` : ""}）`
+    : "";
+  const expPart = stats.explore ? ` · 探索 <b>${stats.explore}</b>` : "";
+  el.innerHTML =
+    `本批 <b>${stats.total}</b> 首：新歌 <b>${stats.discover}</b> · 曲库 <b>${stats.library}</b> · ` +
+    `陌生歌手 <b>${stats.new_artists}</b>${expPart} · <b>${stats.unique_artists}</b> 位歌手${topNote}`;
+}
+
+function previewMixSliders() {
+  state.mixDragging = true;
+  const discPct = Number(document.getElementById("mix-slider-discover")?.value ?? 70);
+  const maxArt = Number(document.getElementById("mix-slider-artist")?.value ?? 2);
+  const newArtPct = Number(document.getElementById("mix-slider-newartist")?.value ?? 40);
+  const expPct = Number(document.getElementById("mix-slider-explore")?.value ?? 20);
+  formatMixReadouts(discPct, maxArt, newArtPct, expPct);
+}
+
+async function commitMixSliders() {
+  state.mixDragging = false;
+  const discPct = Number(document.getElementById("mix-slider-discover")?.value ?? 70);
+  const maxArt = Number(document.getElementById("mix-slider-artist")?.value ?? 2);
+  const newArtPct = Number(document.getElementById("mix-slider-newartist")?.value ?? 40);
+  const expPct = Number(document.getElementById("mix-slider-explore")?.value ?? 20);
+  await updateMixPayload({
+    discover_ratio: Number((discPct / 100).toFixed(2)),
+    max_per_artist: maxArt,
+    new_artist_ratio: Number((newArtPct / 100).toFixed(2)),
+    explore_ratio: Number((expPct / 100).toFixed(2)),
+  });
+}
+
+async function applyMixPreset(preset) {
+  await updateMixPayload({ preset });
+}
+
+async function resetMix() {
+  await updateMixPayload({ reset: true });
+}
+
+async function updateMixPayload(payload) {
+  try {
+    const r = await api("POST", "/api/mix", payload);
+    if (r.scope === "discover" || r.scope === "mixed" || r.scope === "library") {
+      state.scope = r.scope;
+      syncViewButtons();
+    }
+    renderMix(r);
+    if (r.mix_stats) renderMixStats(r.mix_stats);
+    await Promise.all([syncQueueFromServer(true), loadStatus()]);
+    showNote(`推荐配方已切换为「${r.preset_label || r.preset}」，连播队列与 Auto-DJ 已同步更新。`, "ok");
+  } catch (e) {
+    showNote(e.message, "bad");
+  }
+}
+
 function applyQueueResponse(r) {
   state.recs = r.items || [];
   if (typeof r.queue_version === "number") {
@@ -467,6 +594,8 @@ function applyQueueResponse(r) {
   }
   if (seedsUpdated || prevMode !== state.mode) renderSeeds();
   syncViewButtons();
+  if (r.mix) renderMix(r.mix);
+  if (r.mix_stats) renderMixStats(r.mix_stats);
 
   const notes = [];
   if (r.note) notes.push(`<div class="note">${esc(r.note)}</div>`);
@@ -525,6 +654,8 @@ function renderRecs() {
     const originBadge = isLib
       ? `<span class="tag lib" title="曲库内条目，按 ID 精确播放">曲库直推 ${esc(x.playable_sources.join("/"))}</span>`
       : '<span class="tag discover" title="库外发现新歌，经洛雪跨源搜索播放">发现新歌</span>';
+    const newArtistBadge = x.is_new_artist
+      ? '<span class="tag" title="不在当前曲库与已收藏/完播熟人歌手中的新面孔">陌生歌手</span>' : "";
     const genreBadge = x.subgenre || x.genre
       ? `<span class="tag neutral">${esc(x.subgenre || x.genre)}</span>` : "";
     const srcWarn = x.source_warning ? `<span class="tag warn">${esc(x.source_warning)}</span>` : "";
@@ -563,6 +694,7 @@ function renderRecs() {
             ${queueBadge}
             ${pinnedBadge}
             ${originBadge}
+            ${newArtistBadge}
             ${genreBadge}
             ${srcWarn}
           </div>
@@ -878,8 +1010,9 @@ function applyStatus(s) {
   document.getElementById("radio-banner").innerHTML = radio.on || radio.note
     ? `<div class="note ${radio.on ? "ok" : ""}">连续播放：${esc(radio.note || (radio.on ? "进行中" : ""))}</div>` : "";
 
-  // Now playing & Auto-DJ
+  // Now playing & Auto-DJ & Mix
   if (s.now_playing !== undefined) renderNowPlaying(s.now_playing);
+  if (s.mix) renderMix(s.mix);
   if (s.autodj) {
     hydrateViewFromAutoDJ(s.autodj);
     renderAutoDJ(s.autodj);

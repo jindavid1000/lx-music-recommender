@@ -98,6 +98,63 @@
           <span class="muted">未选择种子：点上方“找相似 / + 设为种子”或在下方曲库点选多首歌曲</span>
         </div>
 
+        <!-- 推荐配方（MixProfile）折叠控制条：默认折叠呈清爽胶囊，展开可调 4 预设 + 4 滑块 -->
+        <div class="mix-bar" id="mix-bar">
+          <div class="mix-summary-row" onclick="toggleMixPanel()">
+            <div class="mix-summary-left">
+              <span class="mix-title">推荐配方</span>
+              <span id="mix-preset-pill" class="pill accent">日常均衡</span>
+              <span id="mix-summary-text" class="muted num">70%新歌 · 同歌手≤2 · 陌生歌手40% · 探索20%</span>
+            </div>
+            <button id="mix-toggle-btn" class="sm" type="button" onclick="event.stopPropagation(); toggleMixPanel()">调配比例 ▾</button>
+          </div>
+          <div id="mix-panel" class="mix-panel" style="display:none">
+            <div class="mix-presets">
+              <span class="muted" style="margin-right:2px">快捷预设：</span>
+              <button id="mix-preset-balanced" class="sm" type="button" onclick="applyMixPreset('balanced')">日常均衡</button>
+              <button id="mix-preset-less_familiar" class="sm" type="button" onclick="applyMixPreset('less_familiar')" title="同歌手最多 1 首、提高陌生歌手与新歌比例，治好单歌手霸屏">少推熟人</button>
+              <button id="mix-preset-fresh" class="sm" type="button" onclick="applyMixPreset('fresh')" title="90% 新歌 + 75% 陌生歌手 + 35% 跨风格探索">大胆挖新</button>
+              <button id="mix-preset-nostalgia" class="sm" type="button" onclick="applyMixPreset('nostalgia')" title="80% 曲库老歌重温 + 20% 新歌点缀">曲库怀旧</button>
+              <button class="sm" type="button" onclick="resetMix()" title="恢复默认日常均衡配方" style="margin-left:auto">恢复默认</button>
+            </div>
+            <div class="mix-sliders">
+              <label class="mix-slider-item">
+                <div class="mix-slider-head">
+                  <span>新旧歌比例</span>
+                  <b id="mix-val-discover" class="num">70% 新歌 / 30% 老歌</b>
+                </div>
+                <input id="mix-slider-discover" type="range" min="0" max="100" step="5" value="70"
+                       oninput="previewMixSliders()" onchange="commitMixSliders()">
+              </label>
+              <label class="mix-slider-item">
+                <div class="mix-slider-head">
+                  <span>同歌手每批上限（含合作曲）</span>
+                  <b id="mix-val-artist" class="num">≤ 2 首</b>
+                </div>
+                <input id="mix-slider-artist" type="range" min="1" max="5" step="1" value="2"
+                       oninput="previewMixSliders()" onchange="commitMixSliders()">
+              </label>
+              <label class="mix-slider-item">
+                <div class="mix-slider-head">
+                  <span>陌生歌手占比</span>
+                  <b id="mix-val-newartist" class="num">40%</b>
+                </div>
+                <input id="mix-slider-newartist" type="range" min="0" max="100" step="5" value="40"
+                       oninput="previewMixSliders()" onchange="commitMixSliders()">
+              </label>
+              <label class="mix-slider-item">
+                <div class="mix-slider-head">
+                  <span>跨风格探索度</span>
+                  <b id="mix-val-explore" class="num">20%</b>
+                </div>
+                <input id="mix-slider-explore" type="range" min="0" max="50" step="5" value="20"
+                       oninput="previewMixSliders()" onchange="commitMixSliders()">
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div id="mix-stats-bar" class="mix-stats-bar muted num"></div>
         <div id="radio-banner"></div>
         <div id="note-box"></div>
         <div id="rec-list" class="rec-list">

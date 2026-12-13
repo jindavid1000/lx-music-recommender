@@ -8,7 +8,7 @@ from __future__ import annotations
 import random
 import time
 from collections import defaultdict
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..catalog import Catalog, Track, normalize_key, popularity_map
 from ..config import Config
@@ -16,7 +16,7 @@ from ..linalg import Vector, mean_vector, norm
 from .audio_layer import AudioLayer, feature_map
 from .cf_layer import CFLayer, sparse_cosine
 from .fusion import fuse
-from .rerank import Recommendation, RecContext, rerank
+from .rerank import MixProfile, Recommendation, RecContext, rerank
 from .tag_layer import TagLayer
 
 
@@ -195,7 +195,9 @@ class Engine:
     def recommend(self, query: Optional[Query] = None, n: int = 10, ctx: Optional[RecContext] = None,
                   rng: Optional[random.Random] = None, layers: Optional[Sequence[str]] = None,
                   weights: Optional[Dict[str, float]] = None, exclude: Iterable[str] = (),
-                  now: Optional[float] = None, epsilon: Optional[float] = None) -> List[Recommendation]:
+                  now: Optional[float] = None, epsilon: Optional[float] = None,
+                  mix: Optional[MixProfile] = None, familiar_artists: Optional[Set[str]] = None,
+                  scope: str = "mixed", existing_ids: Sequence[str] = ()) -> List[Recommendation]:
         """layers=[] 时退化为“仅热度”基线（用于对照）。"""
         now = time.time() if now is None else now
         ls = self.layer_scores(query, layers)
@@ -205,11 +207,14 @@ class Engine:
         if not fused and not self.popularity:        # 真实模式：三层都没话可说、又没有热度数据 → 按目录顺序给候选
             fused = {tid: 1.0 for tid in self.catalog.ids()}
         return self._finish(fused, parts, n, ctx, rng, exclude, now, epsilon, ls,
-                            priority=self._priority(query, ls, fused, exclude))
+                            priority=self._priority(query, ls, fused, exclude),
+                            mix=mix, familiar_artists=familiar_artists, scope=scope, existing_ids=existing_ids)
 
     def popularity_only(self, n: int = 10, ctx: Optional[RecContext] = None,
                         exclude: Iterable[str] = (), rng: Optional[random.Random] = None,
-                        now: Optional[float] = None) -> List[Recommendation]:
+                        now: Optional[float] = None,
+                        mix: Optional[MixProfile] = None, familiar_artists: Optional[Set[str]] = None,
+                        scope: str = "mixed", existing_ids: Sequence[str] = ()) -> List[Recommendation]:
         """热度榜基线：同样的重排约束，便于公平对照。
 
         没有任何热度数据时（真实模式刚导入的洛雪曲库全是 0），按目录顺序给候选，
@@ -217,7 +222,8 @@ class Engine:
         """
         scores = dict(self.popularity) or {tid: 1.0 for tid in self.catalog.ids()}
         return self._finish(scores, {tid: {"popularity": v} for tid, v in scores.items()},
-                            n, ctx, rng, exclude, now, 0.0, {}, priority=[])
+                            n, ctx, rng, exclude, now, 0.0, {}, priority=[],
+                            mix=mix, familiar_artists=familiar_artists, scope=scope, existing_ids=existing_ids)
 
     def random(self, n: int = 10, rng: Optional[random.Random] = None, ctx: Optional[RecContext] = None,
                exclude: Iterable[str] = (), now: Optional[float] = None) -> List[Recommendation]:
@@ -232,13 +238,16 @@ class Engine:
     def _finish(self, fused: Dict[str, float], parts: Dict[str, Dict[str, float]], n: int,
                 ctx: Optional[RecContext], rng: Optional[random.Random], exclude: Iterable[str],
                 now: float, epsilon: Optional[float], ls: Dict[str, Dict[str, float]],
-                strategy: Optional[str] = None, priority: Optional[Sequence[Tuple[str, str]]] = None
+                strategy: Optional[str] = None, priority: Optional[Sequence[Tuple[str, str]]] = None,
+                mix: Optional[MixProfile] = None, familiar_artists: Optional[Set[str]] = None,
+                scope: str = "mixed", existing_ids: Sequence[str] = ()
                 ) -> List[Recommendation]:
         active = [name for name in ls if ls[name]] if strategy is None else [strategy]
         if not strategy:
             strategy = "fusion[" + "+".join(active) + "]" if active else "popularity"
         recs = rerank(self.catalog, fused, n, self.cfg, ctx, self.diversity, rng, exclude, now,
-                      strategy, epsilon, priority)
+                      strategy, epsilon, priority, mix=mix, familiar_artists=familiar_artists,
+                      scope=scope, existing_ids=existing_ids)
         for rec in recs:
             rec.parts = {k: v for k, v in (parts.get(rec.track_id) or {}).items()}
         return recs
@@ -334,7 +343,13 @@ class Engine:
                     pretty = [t.replace("艺人:", "同艺人:") for t in shared[:4]]
                     reasons.append("标签重合: " + ", ".join(pretty))
             if rec.recommend_source == "explore":
-                reasons.append("探索位（随机取自排序靠后的候选）")
+                if rec.strategy_id.startswith("explore_cross["):
+                    sub = rec.strategy_id[len("explore_cross["):-1]
+                    reasons.append(f"跨风格探索（{sub}）")
+                elif rec.strategy_id.startswith("serendipity["):
+                    reasons.append(f"跨流派惊喜（{rec.strategy_id[len('serendipity['):-1]}）")
+                else:
+                    reasons.append("探索位（随机取自排序靠后的候选）")
             row = rec.to_dict(self.catalog)
             row["reasons"] = reasons
             out.append(row)

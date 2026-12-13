@@ -1,4 +1,4 @@
-"""命令行入口：lxrec <init|fetch-hetrec|eval|report|serve|collect|recommend|export|probe|livecheck|import-lx|enrich-tags|discover|embed-audio|autodj|service>
+"""命令行入口：lxrec <init|fetch-hetrec|eval|report|serve|collect|recommend|export|probe|livecheck|import-lx|enrich-tags|discover|embed-audio|autodj|mix|service>
 
 不安装也能用：项目根目录下的 ./lxrec 会把 src 加入 PYTHONPATH 后调用本模块。
 """
@@ -375,6 +375,120 @@ def cmd_autodj(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mix(args: argparse.Namespace) -> int:
+    """查看或调整推荐配方（MixProfile）：在线优先调用 /api/mix，服务未启动时自动持久化到本地 SQLite。"""
+    import urllib.error
+    import urllib.request
+    from .lx.autodj import STATE_KEY as AUTODJ_KEY
+    from .rec.rerank import MIX_PRESETS, MixProfile
+    from .signals.store import EventStore
+
+    cfg = _cfg(args)
+    host = str(cfg.get("server.host", "127.0.0.1"))
+    port = int(args.port or cfg.get("server.port", 23340))
+    base_url = f"http://{host}:{port}/api/mix"
+
+    payload: Optional[Dict[str, Any]] = None
+    if args.action == "preset":
+        if not args.preset_name:
+            print(f"需要指定预设名称：{', '.join(MIX_PRESETS.keys())}", file=sys.stderr)
+            return 2
+        if args.preset_name not in MIX_PRESETS:
+            print(f"未知预设：{args.preset_name!r}，可选：{', '.join(MIX_PRESETS.keys())}", file=sys.stderr)
+            return 2
+        payload = {"preset": args.preset_name}
+    elif args.action == "set":
+        payload = {}
+        if args.reset:
+            payload["reset"] = True
+        if args.discover is not None:
+            payload["discover_ratio"] = float(args.discover)
+        if args.max_artist is not None:
+            payload["max_per_artist"] = int(args.max_artist)
+        if args.new_artist is not None:
+            payload["new_artist_ratio"] = float(args.new_artist)
+        if args.explore is not None:
+            payload["explore_ratio"] = float(args.explore)
+        if not payload:
+            print("请至少传入一个参数（--discover / --max-artist / --new-artist / --explore / --reset）", file=sys.stderr)
+            return 2
+
+    online = False
+    data: Optional[Dict[str, Any]] = None
+    try:
+        if payload is None:
+            with urllib.request.urlopen(base_url, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                online = True
+        else:
+            req = urllib.request.Request(
+                base_url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                online = True
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        print(f"修改推荐配方失败（HTTP {exc.code}）：{body}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        data = None
+
+    if data is None:
+        # 离线回退：直接读写 SQLite state["mix"] 并同步 state["autodj"].scope
+        store = EventStore(cfg.path("paths.db_file"))
+        try:
+            mcfg = cfg.get("mix", {}) or {}
+            saved = store.load_state("mix") or {}
+            cur = MixProfile.from_dict(saved, base=MixProfile.from_dict(mcfg))
+            last_mixed = float(saved.get("last_mixed_discover_ratio") or (cur.discover_ratio if 0 < cur.discover_ratio < 1 else 0.70))
+            if payload is not None:
+                cur = MixProfile.from_dict(payload, base=cur)
+                if 0.0 < cur.discover_ratio < 1.0:
+                    last_mixed = cur.discover_ratio
+                store.save_state("mix", {
+                    "discover_ratio": cur.discover_ratio,
+                    "max_per_artist": cur.max_per_artist,
+                    "new_artist_ratio": cur.new_artist_ratio,
+                    "explore_ratio": cur.explore_ratio,
+                    "last_mixed_discover_ratio": last_mixed,
+                })
+                target_scope = "discover" if cur.discover_ratio >= 0.999 else ("library" if cur.discover_ratio <= 0.001 else "mixed")
+                adj = store.load_state(AUTODJ_KEY) or {}
+                if adj.get("scope") != target_scope:
+                    adj["scope"] = target_scope
+                    store.save_state(AUTODJ_KEY, adj)
+            else:
+                adj = store.load_state(AUTODJ_KEY) or {}
+                target_scope = str(adj.get("scope") or ("discover" if cur.discover_ratio >= 0.999 else ("library" if cur.discover_ratio <= 0.001 else "mixed")))
+            data = {**cur.to_dict(), "scope": target_scope, "presets": {k: dict(v) for k, v in MIX_PRESETS.items()}}
+        finally:
+            store.close()
+
+    if args.json:
+        print(json.dumps({**data, "online": online}, ensure_ascii=False, indent=2))
+        return 0
+
+    mode_txt = "在线服务已生效" if online else "离线配置已持久化（启动服务后生效）"
+    print(f"推荐配方（Mix）：{data.get('preset_label') or data.get('preset')} [{data.get('preset')}]（{mode_txt}）")
+    print(
+        f"  新歌占比：{int(round(float(data.get('discover_ratio', 0.7)) * 100))}%（曲库老歌 {int(round((1.0 - float(data.get('discover_ratio', 0.7))) * 100))}%）"
+        f" · 同歌手上限：≤ {data.get('max_per_artist')} 首"
+        f" · 陌生歌手：{int(round(float(data.get('new_artist_ratio', 0.4)) * 100))}%"
+        f" · 跨风格探索：{int(round(float(data.get('explore_ratio', 0.2)) * 100))}%"
+    )
+    stats = data.get("mix_stats")
+    if isinstance(stats, dict) and stats.get("total"):
+        print(
+            f"  当前队列实测（{stats['total']} 首）：新歌 {stats['discover']} · 曲库 {stats['library']} · "
+            f"陌生歌手 {stats['new_artists']} · {stats['unique_artists']} 位歌手（最高单歌手 {stats['max_artist_count']} 首）"
+        )
+    return 0
+
+
 def cmd_service(args: argparse.Namespace) -> int:
     """管理 macOS launchd 常驻用户服务（登录自启、崩溃自拉起、日志写 data/serve.log）。"""
     from .lx import service as S
@@ -557,10 +671,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=("on", "off", "status"))
     p.add_argument("--mode", choices=("personalized", "similar"), help="统一队列推荐模式")
     p.add_argument("--scope", choices=("discover", "mixed", "library"), help="续播候选范围")
-    p.add_argument("--prequeue-seconds", type=float, help="剩余多少秒时静默预排下一首（默认 25）")
+    p.add_argument("--prequeue-seconds", type=float, help="剩余多少秒时静默预排下一首（默认 35）")
     p.add_argument("--port", type=int, help="服务端口（默认 23340）")
     p.add_argument("--json", action="store_true", help="以 JSON 输出")
     p.set_defaults(func=cmd_autodj)
+
+    p = sub.add_parser("mix", help="查看或调整自定义推荐配方（新旧歌/同歌手上限/陌生歌手/探索比例）")
+    p.add_argument("action", choices=("status", "preset", "set"))
+    p.add_argument("preset_name", nargs="?", help="预设名（balanced / less_familiar / fresh / nostalgia）")
+    p.add_argument("--discover", type=float, help="发现新歌比例（0.0–1.0）")
+    p.add_argument("--max-artist", type=int, help="单批同一歌手上限（1–5，合作曲合并计数）")
+    p.add_argument("--new-artist", type=float, help="陌生歌手占比（0.0–1.0）")
+    p.add_argument("--explore", type=float, help="跨风格探索比例（0.0–0.5）")
+    p.add_argument("--reset", action="store_true", help="重置为默认日常均衡配方")
+    p.add_argument("--port", type=int, help="服务端口（默认 23340）")
+    p.add_argument("--json", action="store_true", help="以 JSON 输出")
+    p.set_defaults(func=cmd_mix)
 
     p = sub.add_parser("service", help="管理 macOS launchd 常驻后台服务")
     p.add_argument("action", choices=("install", "status", "restart", "uninstall"))
