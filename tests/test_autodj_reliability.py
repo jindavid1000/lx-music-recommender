@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from lxrec import server  # noqa: E402
-from lxrec.catalog import Catalog, Track, normalize_key, to_simplified  # noqa: E402
+from lxrec.catalog import Catalog, Track, normalize_key, to_simplified, tracks_equivalent  # noqa: E402
 from lxrec.config import Config  # noqa: E402
 from lxrec.lx import pusher  # noqa: E402
 from lxrec.signals import rules as R  # noqa: E402
@@ -577,15 +577,283 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                         httpd.shutdown()
                         httpd.server_close()
 
-                # 看板展示接管/未命中统计并通过 node --check
+                # 看板展示接管/未命中统计与统一连播按钮，并通过 node --check
                 html = load_dashboard_html()
                 self.assertIn("自动接管", html)
                 self.assertIn("预排未命中", html)
+                self.assertIn("startUnifiedAutoDJ", html)
                 node = shutil.which("node")
                 if node:
                     res = subprocess.run([node, "--check", str(ROOT / "src/lxrec/web/app.js")],
                                          capture_output=True, text=True, timeout=15)
                     self.assertEqual(res.returncode, 0, res.stderr)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+
+class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
+    def test_scenario1_mid_song_error_pulse_slip_rescues_same_song_first(self):
+        """场景 1：曲目播到 60s 突发 1s status=error（即使伴随 pause）→ 洛雪跳进试听列表 Y → 绝不误判手切，优先抢救同一首歌。"""
+        # 1a) 库内多源曲（江南：kw 故障 + wy 健康）→ 优先切健康源 wy 抢回同一首歌
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            app._note_source_result("kw", False, "江南")
+            app._note_source_result("wy", True)
+            calls = []
+            try:
+                col = FakeCollector({"status": "playing", "name": "江南", "singer": "林俊杰",
+                                     "duration": 267.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="mixed", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+
+                    # 正常播到第 60s
+                    col.latest["progress"] = 60.0
+                    app.autodj.evaluate_once(now=1050.0)
+                    self.assertEqual(calls, [])
+
+                    # SSE 闪出 1 秒 status=error（随后洛雪 handleError -> setStop 可能发 paused）
+                    app.autodj.on_player_state({"status": "error", "name": "江南", "singer": "林俊杰", "duration": 267.0, "progress": 60.0})
+                    app.autodj.on_player_state({"status": "paused", "name": "江南", "singer": "林俊杰", "duration": 267.0, "progress": 60.0})
+
+                    # 1 秒后洛雪 autoSkipOnError 跳入试听列表《美人鱼》！
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    st = app.autodj.evaluate_once(now=1051.5)
+
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][0][0]["track_id"], "l:jiangnan")
+                    self.assertEqual(calls[0][0][0]["source"], "wy")
+                    self.assertFalse(calls[0][1]["play_later"])
+                    self.assertEqual(st["same_song_rescued_count"], 1)
+                    self.assertEqual(st["takeover_count"], 0)
+                    self.assertIn("抢救同一首歌", st["last_action"])
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+        # 1b) 库外发现曲（发如雪）播到 60s 突发 error 跳进试听列表 → 用精简 searchPlay 抢救同一首歌
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                col = FakeCollector({"status": "playing", "name": "发如雪", "singer": "周杰伦",
+                                     "duration": 301.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=2000.0)
+                    col.latest["progress"] = 60.0
+                    app.autodj.evaluate_once(now=2050.0)
+
+                    app.autodj.on_player_state({"status": "error", "name": "发如雪", "singer": "周杰伦", "duration": 301.0, "progress": 60.0})
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    st = app.autodj.evaluate_once(now=2051.2)
+
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][0][0]["track_id"], "d:faxue")
+                    self.assertFalse(calls[0][1]["play_later"])
+                    self.assertTrue(calls[0][1].get("relaxed_search"))
+                    self.assertEqual(st["same_song_rescued_count"], 1)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_scenario2_repeated_rescue_failure_advances_queue_and_trips_circuit_breaker(self):
+        """场景 2：同歌抢救后再次报错跳进试听列表 → 立刻推进 RecQueue 接管下一首推荐，绝不滞留试听列表，且达熔断上限不死循环。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            app.autodj.max_consecutive_takeovers = 3
+            calls = []
+            try:
+                col = FakeCollector({"status": "playing", "name": "发如雪", "singer": "周杰伦",
+                                     "duration": 301.0, "progress": 60.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+
+                    # 第 1 次出错跳入《美人鱼》→ 抢救同一首歌《发如雪》(consecutive=1)
+                    app.autodj.on_player_state({"status": "error", "name": "发如雪", "singer": "周杰伦", "duration": 301.0, "progress": 60.0})
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    st1 = app.autodj.evaluate_once(now=1002.0)
+                    self.assertEqual(st1["same_song_rescued_count"], 1)
+                    self.assertEqual(st1["takeover_count"], 0)
+                    self.assertEqual(calls[0][0][0]["track_id"], "d:faxue")
+
+                    # 抢救后的《发如雪》刚开播又爆 error 跳回《美人鱼》→ 同歌抢救已耗尽，立刻推进 RecQueue 下一首！(consecutive=2)
+                    col.latest.update({"status": "playing", "name": "发如雪", "singer": "周杰伦", "duration": 301.0, "progress": 1.0})
+                    app.autodj.evaluate_once(now=1004.0)
+                    app.autodj.on_player_state({"status": "error", "name": "发如雪", "singer": "周杰伦", "duration": 301.0, "progress": 2.0})
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    st2 = app.autodj.evaluate_once(now=1006.0)
+                    self.assertEqual(len(calls), 2)
+                    next_tid = calls[1][0][0]["track_id"]
+                    self.assertNotEqual(next_tid, "d:faxue")
+                    self.assertEqual(st2["takeover_count"], 1)
+                    self.assertIn("d:faxue", app.autodj._failed_ids)
+
+                    # 接管曲再次刚开播就闪错跳回《美人鱼》→ 再次抢救/推进到第 3 次（consecutive=3）
+                    next_tr = app.catalog.get(next_tid)
+                    col.latest.update({"status": "playing", "name": next_tr.title, "singer": next_tr.artist_name, "duration": float(next_tr.duration), "progress": 1.0})
+                    app.autodj.evaluate_once(now=1008.0)
+                    app.autodj.on_player_state({"status": "error", "name": next_tr.title, "singer": next_tr.artist_name, "duration": float(next_tr.duration), "progress": 2.0})
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    app.autodj.evaluate_once(now=1010.0)
+                    self.assertEqual(len(calls), 3)
+
+                    # 第 4 次连续失败触发熔断上限（max=3），绝不死循环！
+                    third_tr = app.catalog.get(calls[2][0][0]["track_id"])
+                    col.latest.update({"status": "playing", "name": third_tr.title, "singer": third_tr.artist_name, "duration": float(third_tr.duration), "progress": 1.0})
+                    app.autodj.evaluate_once(now=1012.0)
+                    app.autodj.on_player_state({"status": "error", "name": third_tr.title, "singer": third_tr.artist_name, "duration": float(third_tr.duration), "progress": 2.0})
+                    col.latest.update({"status": "playing", "name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 0.5})
+                    st4 = app.autodj.evaluate_once(now=1014.0)
+                    self.assertEqual(len(calls), 3)
+                    self.assertIn("上限", st4["last_action"])
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_scenario3_lx_self_recovery_stays_hands_off_and_subsequent_manual_switch_respected(self):
+        """场景 3：X 报 error 但洛雪自行换源恢复留在 X → 零干预、零推送；之后用户手切 Y 依然完全尊重手切。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                col = FakeCollector({"status": "playing", "name": "发如雪", "singer": "周杰伦",
+                                     "duration": 301.0, "progress": 60.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+
+                    # 爆 error，但洛雪自己换源成功、仍留在《发如雪》恢复 playing
+                    app.autodj.on_player_state({"status": "error", "name": "发如雪", "singer": "周杰伦", "duration": 301.0, "progress": 60.0})
+                    app.autodj.on_player_state({"status": "playing", "name": "发如雪", "singer": "周杰伦", "duration": 301.0, "progress": 62.0})
+                    col.latest["progress"] = 62.0
+                    st_rec = app.autodj.evaluate_once(now=1003.0)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(st_rec["same_song_rescued_count"], 0)
+                    self.assertEqual(st_rec["takeover_count"], 0)
+
+                    # 之后用户在 70s 手动切到《爱笑的眼睛》：绝不误接管！
+                    col.latest.update({"status": "playing", "name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 1.0})
+                    st_manual = app.autodj.evaluate_once(now=1011.0)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(st_manual["same_song_rescued_count"], 0)
+                    self.assertEqual(st_manual["takeover_count"], 0)
+                    self.assertIn("跟随你刚点的", st_manual["last_action"])
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_scenario4_mid_song_manual_switch_without_error_never_hijacked(self):
+        """场景 4：X 正常播到 60s（期间从未出现 status=error）→ 用户手动切到 Y → 100% 尊重手切、绝不抢播。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                col = FakeCollector({"status": "playing", "name": "发如雪", "singer": "周杰伦",
+                                     "duration": 301.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+                    col.latest["progress"] = 60.0
+                    app.autodj.evaluate_once(now=1050.0)
+
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 1.0})
+                    st = app.autodj.evaluate_once(now=1052.0)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(st["same_song_rescued_count"], 0)
+                    self.assertEqual(st["takeover_count"], 0)
+                    self.assertIn("跟随你刚点的", st["last_action"])
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_scenario5_equivalent_track_matching_legacy_25s_migration_and_radio_unification(self):
+        """场景 5：跨来源等价匹配（手心的蔷薇/繁简）、旧 prequeue_seconds=25.0 迁移到 35.0、Radio 让位消除与快速失败。"""
+        # 5a) 跨来源等价匹配：d:手心的蔷薇|林俊杰 vs 洛雪回报「手心的蔷薇 - 林俊杰、G.E.M.邓紫棋」
+        cat = _reliability_catalog()
+        matched = cat.lookup_key("手心的蔷薇", "林俊杰、G.E.M.邓紫棋")
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched.id, "d:qiangwei")
+        self.assertTrue(tracks_equivalent("手心的蔷薇 (feat. 邓紫棋)", "林俊杰", "手心的蔷薇", "林俊杰、G.E.M.邓紫棋"))
+        self.assertTrue(tracks_equivalent("醜八怪", "薛之谦", "丑八怪", "薛之谦"))
+        self.assertTrue(tracks_equivalent("黑暗騎士 (feat. 五月天)", "林俊杰", "黑暗骑士", "林俊杰、五月天"))
+
+        # 5b) 旧持久化 state["autodj"]（无 schema 且 prequeue_seconds=25.0）重启自动迁移到 35.0；显式 20.0 保留
+        with tempfile.TemporaryDirectory() as td:
+            cfg, app = _make_app(Path(td))
+            try:
+                app.store.save_state("autodj", {
+                    "enabled": True, "mode": "personalized", "scope": "mixed",
+                    "seed_ids": [], "limit": 10, "prequeue_seconds": 25.0,
+                    "prequeue_ratio": 0.75, "min_played_seconds": 15.0,
+                })
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+            app2 = server.App(cfg, demo=False)
+            try:
+                self.assertEqual(app2.autodj.prequeue_seconds, 35.0)
+                saved_after = app2.store.load_state("autodj")
+                self.assertEqual(saved_after.get("schema"), 2)
+                self.assertEqual(saved_after.get("prequeue_seconds"), 35.0)
+                # 用户在 v2 显式设置为 25.0 时则尊重不改
+                app2.autodj.configure(prequeue_seconds=25.0)
+            finally:
+                app2.autodj.stop()
+                app2.store.close()
+
+            app3 = server.App(cfg, demo=False)
+            try:
+                self.assertEqual(app3.autodj.prequeue_seconds, 25.0)
+            finally:
+                app3.autodj.stop()
+                app3.store.close()
+
+        # 5c) Auto-DJ _is_autodj_track 等价识别 + 开启 Auto-DJ 自动停旧 Radio + wait_lx_recovery 跳走即快速失败
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            try:
+                # 登记跨源副本，验证 _is_autodj_track 仍能识别出它是正在播的 Auto-DJ 曲目
+                app.catalog.add(Track(id="x:手心的蔷薇|林俊杰、g.e.m.邓紫棋", title="手心的蔷薇",
+                                      artist_id="ar:jj_gem", artist_name="林俊杰、G.E.M.邓紫棋", duration=280))
+                app.autodj._playing_autodj_track = {"track_id": "d:qiangwei", "title": "手心的蔷薇 (feat. 邓紫棋)", "singer": "林俊杰"}
+                self.assertTrue(app.autodj._is_autodj_track("x:手心的蔷薇|林俊杰、g.e.m.邓紫棋", time.time()))
+
+                # 开启 Auto-DJ 时若旧 Radio 仍在运行，自动停止旧 Radio 不让位
+                app.radio["on"] = True
+                app.autodj.configure(enabled=True)
+                app.autodj.stop()
+                self.assertFalse(app.radio["on"])
+
+                # wait_lx_recovery：洛雪已跳到别的歌 playing(duration>0) → 毫秒级立刻返回 failed，绝不白等 6s！
+                app.collector = FakeCollector({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 1.0})
+                t0 = time.time()
+                outcome = app.wait_lx_recovery(app.catalog.get("d:faxue"), grace_seconds=5.0)
+                self.assertEqual(outcome, "failed")
+                self.assertLess(time.time() - t0, 1.0)
             finally:
                 app.autodj.stop()
                 app.store.close()

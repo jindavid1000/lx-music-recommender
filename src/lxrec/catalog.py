@@ -48,6 +48,40 @@ def normalize_key(text: str) -> str:
     return re.sub(r"[\s\-—–_·,，。!！?？'\"’‘`]", "", text).lower()
 
 
+_SINGER_TOKEN_RX = re.compile(r"\s*(?:、|&|;|；|/|，|,|\||×|\bfeat\.?\b|\bft\.?\b|\bwith\b)\s*", re.I)
+_TITLE_FEAT_RX = re.compile(r"[\(\[（【]\s*(?:feat\.?|ft\.?|featuring|with)\s+([^)\]）】]+)[\)\]）】]", re.I)
+
+
+def _singer_tokens(singer: str, title: str = "") -> set:
+    tokens = set()
+    for part in _SINGER_TOKEN_RX.split(to_simplified(singer or "")):
+        norm = normalize_key(part)
+        if norm:
+            tokens.add(norm)
+    for m in _TITLE_FEAT_RX.finditer(to_simplified(title or "")):
+        for part in _SINGER_TOKEN_RX.split(m.group(1)):
+            norm = normalize_key(part)
+            if norm:
+                tokens.add(norm)
+    full = normalize_key(singer or "")
+    if full:
+        tokens.add(full)
+    return tokens
+
+
+def tracks_equivalent(title_a: str, singer_a: str, title_b: str, singer_b: str) -> bool:
+    """判断两组（歌名, 歌手）是否指向同一首歌（繁简统一、去版本后缀、兼容合作艺人展开如 林俊杰 vs 林俊杰、G.E.M.邓紫棋）。"""
+    ta, tb = normalize_key(title_a), normalize_key(title_b)
+    if not ta or ta != tb:
+        return False
+    sa, sb = normalize_key(singer_a), normalize_key(singer_b)
+    if not sa or not sb:
+        return True
+    if sa == sb or sa in sb or sb in sa:
+        return True
+    return bool(_singer_tokens(singer_a, title_a) & _singer_tokens(singer_b, title_b))
+
+
 @dataclass
 class Track:
     id: str
@@ -94,6 +128,7 @@ class Catalog:
         self.audio: Dict[str, Vector] = dict(audio or {})
         self.meta: Dict[str, Any] = dict(meta or {})
         self._keys: Dict[str, str] = {}
+        self._by_title: Dict[str, List[str]] = {}
         self._by_tag: Dict[str, List[str]] = {}
         self.artists: Dict[str, str] = {}
         self.rebuild_tag_index()
@@ -103,7 +138,28 @@ class Catalog:
         return self.tracks.get(track_id)
 
     def lookup_key(self, title: str, singer: str) -> Optional[Track]:
-        return self.tracks.get(self._keys.get(normalize_key(title) + "|" + normalize_key(singer), ""))
+        nt, ns = normalize_key(title), normalize_key(singer)
+        exact = self.tracks.get(self._keys.get(nt + "|" + ns, ""))
+        if exact is not None or not nt or not ns:
+            return exact
+        # 跨来源等价兜底：如推送的是 d:手心的蔷薇|林俊杰，洛雪回报的是 手心的蔷薇 - 林俊杰、G.E.M.邓紫棋
+        q_tokens = _singer_tokens(singer, title)
+        best: Optional[Track] = None
+        best_score = (-1, -1)
+        for tid in self._by_title.get(nt, ()):
+            cand = self.tracks.get(tid)
+            if cand is None:
+                continue
+            cs = normalize_key(cand.artist_name)
+            c_tokens = _singer_tokens(cand.artist_name, cand.title)
+            overlap = q_tokens & c_tokens
+            if not overlap and not (cs and (cs in ns or ns in cs)):
+                continue
+            rank_key = (1 if cand.playable_entries else 0, len(overlap))
+            if rank_key > best_score:
+                best = cand
+                best_score = rank_key
+        return best
 
     def embedding(self, track_id: str) -> Optional[Vector]:
         return self.audio.get(track_id)
@@ -114,6 +170,7 @@ class Catalog:
     def rebuild_tag_index(self) -> None:
         """歌曲标签 / 艺人 / 列表发生变更后刷新内存倒排与归一化键索引（同键优先曲库可播条目）。"""
         self._keys = {}
+        self._by_title = {}
         self._by_tag = {}
         self.artists = {}
         for t in self.tracks.values():
@@ -124,6 +181,9 @@ class Catalog:
                 existing = self.tracks.get(existing_id)
                 if existing is not None and not existing.playable_entries and t.playable_entries:
                     self._keys[t.key] = t.id
+            nt = normalize_key(t.title)
+            if nt:
+                self._by_title.setdefault(nt, []).append(t.id)
             self.artists[t.artist_id] = t.artist_name
             for tag in dict.fromkeys(t.tags):
                 self._by_tag.setdefault(tag, []).append(t.id)
@@ -136,6 +196,9 @@ class Catalog:
             return track.id
         self.tracks[track.id] = track
         self._keys[track.key] = track.id
+        nt = normalize_key(track.title)
+        if nt:
+            self._by_title.setdefault(nt, []).append(track.id)
         self.artists[track.artist_id] = track.artist_name
         for tag in dict.fromkeys(track.tags):
             self._by_tag.setdefault(tag, []).append(track.id)

@@ -89,7 +89,7 @@
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button class="primary sm" onclick="refreshQueue()" title="按当前条件换一批新推荐（已预排进洛雪的队首保持不变）">刷新队列</button>
             <button class="sm" onclick="pushAll()" title="把整份队列一次性送进洛雪“稍后播放”（不打断当前播放）">推送整份队列</button>
-            <button id="radio-btn" class="sm" onclick="toggleRadio()" title="从当前推荐队列中按 ID 连续精确播放曲库歌曲">▶ 连续播放</button>
+            <button id="radio-btn" class="sm" onclick="startUnifiedAutoDJ()" title="统一开启 Auto-DJ 自动续播并从队列第 1 首开播（具备中途报错抢救与防滑回试听列表接管）">▶ 开始连播</button>
           </div>
         </div>
 

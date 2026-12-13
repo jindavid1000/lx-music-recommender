@@ -934,6 +934,9 @@ class App:
                 return "recovered"
             if name == mine and st == "paused" and dur > 0.0:
                 return "paused"
+            # 洛雪已经放弃当前歌并跳到别的歌（常见于后台 document.hidden 自动跳过滑进试听列表）：立刻结束等待！
+            if name and name != mine and st == "playing" and dur > 0.0:
+                return "failed"
             if now >= deadline:
                 return "failed"
             time.sleep(min(poll_interval, max(0.05, deadline - now)))

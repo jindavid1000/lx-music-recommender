@@ -787,23 +787,33 @@ async function pushAll() {
   } catch (e) { showNote(e.message, "bad"); }
 }
 
-async function toggleRadio() {
-  const on = Boolean(state.status && state.status.radio && state.status.radio.on);
+async function startUnifiedAutoDJ() {
+  const radioOn = Boolean(state.status && state.status.radio && state.status.radio.on);
   try {
-    if (on) {
+    if (radioOn) {
       await api("POST", "/api/radio", { on: false });
-      showNote("连续播放已停止。", "");
-    } else {
-      const payload = {
-        on: true,
-        n: 10,
-        mode: state.mode === "similar" && state.seeds.length ? "similar" : "personalized",
-        seed_ids: state.mode === "similar" ? state.seeds.map((s) => s.id) : [],
-        seed_id: state.mode === "similar" && state.seeds.length ? state.seeds[0].id : undefined,
-      };
-      const r = await api("POST", "/api/radio", payload);
-      showNote(`连续播放已启动：${r.note || ""}`, "ok");
+      showNote("已停止旧版电台模式，现由 Auto-DJ 统一接管自动续播。", "ok");
+      await loadStatus();
+      return;
     }
+    const djOn = Boolean(state.status && state.status.autodj && state.status.autodj.enabled);
+    if (!djOn) {
+      const dj = await api("POST", "/api/autodj", { enabled: true });
+      if (state.status) state.status.autodj = dj;
+      renderAutoDJ(dj);
+    }
+    const act = await api("POST", "/api/autodj/action", { action: "play_now" });
+    if (state.status) state.status.autodj = act;
+    renderAutoDJ(act);
+    showNote(act.last_action || "已开启 Auto-DJ 并开始按推荐连播队列播放。", "ok");
+    await Promise.all([syncQueueFromServer(true), loadStatus()]);
+  } catch (e) { showNote(e.message, "bad"); }
+}
+
+async function stopLegacyRadio() {
+  try {
+    await api("POST", "/api/radio", { on: false });
+    showNote("已停止旧版电台模式。", "");
     await loadStatus();
   } catch (e) { showNote(e.message, "bad"); }
 }
@@ -1002,13 +1012,22 @@ function applyStatus(s) {
   const discN = s.library ? (s.library.discover_tracks ?? 0) : 0;
   document.getElementById("catalog-pill").textContent = `曲库 ${libN} · 发现 ${discN}`;
 
-  // Radio banner & button
+  // Unified Auto-DJ continuous play button & legacy radio banner (only shown if legacy /api/radio is active)
   const radio = s.radio || {};
   const radioBtn = document.getElementById("radio-btn");
-  radioBtn.textContent = radio.on ? `■ 停止连续播放 (${radio.played || 0}/${radio.n || 0})` : "▶ 连续播放";
-  radioBtn.classList.toggle("danger", Boolean(radio.on));
-  document.getElementById("radio-banner").innerHTML = radio.on || radio.note
-    ? `<div class="note ${radio.on ? "ok" : ""}">连续播放：${esc(radio.note || (radio.on ? "进行中" : ""))}</div>` : "";
+  if (radioBtn) {
+    if (radio.on) {
+      radioBtn.textContent = `■ 停止旧电台 (${radio.played || 0}/${radio.n || 0})`;
+      radioBtn.classList.add("danger");
+    } else {
+      const djOn = Boolean(s.autodj && s.autodj.enabled);
+      radioBtn.textContent = djOn ? "▶ 从队首连播" : "▶ 开始连播";
+      radioBtn.classList.remove("danger");
+    }
+  }
+  document.getElementById("radio-banner").innerHTML = radio.on
+    ? `<div class="note warn">旧版电台运行中（${esc(radio.note || "进行中")}），Auto-DJ 暂让位 <button class="sm" style="margin-left:8px" onclick="stopLegacyRadio()">停止并切回 Auto-DJ</button></div>`
+    : "";
 
   // Now playing & Auto-DJ & Mix
   if (s.now_playing !== undefined) renderNowPlaying(s.now_playing);
