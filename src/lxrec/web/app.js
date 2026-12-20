@@ -345,6 +345,7 @@ function renderAutoDJ(dj) {
   const statBits = [];
   if (dj.queued_count) statBits.push(`已续播 ${dj.queued_count} 首`);
   if (dj.takeover_count) statBits.push(`自动接管 ${dj.takeover_count} 次`);
+  if (dj.manual_next_takeover_count) statBits.push(`下一首兑现 ${dj.manual_next_takeover_count} 次`);
   if (dj.prequeue_miss_count) statBits.push(`预排未命中 ${dj.prequeue_miss_count} 次`);
   if (dj.same_song_rescued_count) statBits.push(`同歌换源 ${dj.same_song_rescued_count} 次`);
   if (dj.recovered_count) statBits.push(`切歌补推 ${dj.recovered_count} 次`);

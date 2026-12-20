@@ -705,6 +705,23 @@ class App:
             self.store.save_state("lx_list_membership", updated)
         return new_events, counts
 
+    def load_lx_rows_for_lists(self) -> Tuple[List[Dict[str, Any]], str]:
+        """返回洛雪各列表的条目顺序快照（WAL 安全只读），供 Auto-DJ 判定「用户点下一首」时新歌是否为列表顺序下一首。"""
+        if self.demo:
+            return [], ""
+        if not hasattr(self, "_lx_list_rows"):
+            self._lx_list_rows: List[Dict[str, Any]] = []
+        if self._lx_list_rows and (time.time() - getattr(self, "_lx_list_rows_ts", 0.0)) <= 20.0:
+            return list(self._lx_list_rows), "cache"
+        try:
+            rows, src = load_rows(include_temp=False)
+        except Exception as exc:                      # noqa: BLE001
+            self.last_error = f"读取洛雪列表顺序失败：{exc}"
+            return list(self._lx_list_rows), ""
+        self._lx_list_rows = [dict(r) for r in rows]
+        self._lx_list_rows_ts = time.time()
+        return list(self._lx_list_rows), src
+
     def import_library(self, db: Optional[str] = None, backup: Optional[str] = None,
                        include_temp: Optional[bool] = None) -> Dict[str, Any]:
         """导入洛雪曲库（WAL 安全只读快照），补全风格分类、热更新索引并触发增量收藏/歌单反馈。"""
@@ -713,6 +730,7 @@ class App:
         inc_temp = bool(self.cfg.get("lx.import_include_temp", False)) if include_temp is None else bool(include_temp)
         rows, source = load_rows(Path(db) if db else None, Path(backup) if backup else None, include_temp=inc_temp)
         with self.lock:
+            self._lx_list_rows = [dict(r) for r in rows]
             stats = import_library(self.catalog, rows)
             backfill_catalog_taxonomy(self.catalog)
             self._rebuild_indices()

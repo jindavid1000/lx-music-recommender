@@ -132,6 +132,15 @@ def read_db(db_path: Path, include_temp: bool = False) -> List[Dict[str, Any]]:
         try:
             con.execute("PRAGMA query_only = ON")
             names = dict(con.execute('SELECT "id", "name" FROM my_list').fetchall())
+            # 洛雪的真实列表顺序存于 my_list_music_info_order（见 dbService/modules/list/statements.ts 的 ORDER BY O."order"），
+            # 用于判定「用户点下一首」时新歌是否正好是列表顺序的下一首
+            order_of: Dict[Tuple[str, str], int] = {}
+            try:
+                for list_id, music_id, order in con.execute(
+                        'SELECT "listId", "musicInfoId", "order" FROM my_list_music_info_order'):
+                    order_of[(str(list_id), str(music_id))] = int(order)
+            except sqlite3.Error:
+                pass
             for list_id, music_id, name, singer, source, interval, meta in con.execute(
                     'SELECT m."listId", m."id", m."name", m."singer", m."source", m."interval", m."meta" FROM my_list_music_info m'):
                 if not include_temp and list_id == "temp":
@@ -141,7 +150,8 @@ def read_db(db_path: Path, include_temp: bool = False) -> List[Dict[str, Any]]:
                 except ValueError:
                     meta_obj = {}
                 list_name = LIST_NAMES.get(list_id) or names.get(list_id) or list_id
-                rows.append({"name": name, "singer": singer,
+                rows.append({"name": name, "singer": singer, "list_id": list_id,
+                             "order": order_of.get((str(list_id), str(music_id)), len(rows)),
                              "entry": _entry_from_new({"id": music_id, "source": source, "interval": interval, "meta": meta_obj},
                                                       list_id, list_name)})
         finally:

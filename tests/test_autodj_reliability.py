@@ -591,6 +591,163 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                 app.autodj.stop()
                 app.store.close()
 
+    def test_scenario6_manual_next_takeover_when_list_slips_to_next_list_track(self):
+        """场景 6：Auto-DJ 开启 + 用户在非尾声点「下一首」→ 洛雪稍后列表为空、滑到试听列表顺序下一首 → 立刻兑现推荐队列队首。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                # 模拟洛雪 default 列表顺序：麦恩莉(0) → 美人鱼(1) → 爱笑的眼睛(2)
+                app._lx_list_rows = [
+                    {"name": "麦恩莉", "singer": "方大同", "list_id": "default", "order": 10, "entry": {"list_ids": ["default"]}},
+                    {"name": "美人鱼", "singer": "林俊杰", "list_id": "default", "order": 20, "entry": {"list_ids": ["default"]}},
+                    {"name": "爱笑的眼睛", "singer": "林俊杰", "list_id": "default", "order": 30, "entry": {"list_ids": ["default"]}},
+                ]
+                app._lx_list_rows_ts = time.time()
+                col = FakeCollector({"status": "playing", "name": "麦恩莉", "singer": "方大同",
+                                     "duration": 288.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+
+                    # 正常播到 95s（远未到尾声预排窗口）
+                    col.latest["progress"] = 95.0
+                    app.autodj.evaluate_once(now=1085.0)
+                    self.assertEqual(calls, [])
+
+                    # 用户点「下一首」：洛雪 tempPlayList 为空，按列表顺序滑到试听列表下一首《美人鱼》！
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    st = app.autodj.evaluate_once(now=1086.0)
+
+                    self.assertEqual(len(calls), 1)
+                    self.assertFalse(calls[0][1]["play_later"])
+                    self.assertIn("autodj_manual_next", calls[0][0][0]["strategy_id"])
+                    self.assertEqual(st["manual_next_takeover_count"], 1)
+                    self.assertEqual(st["takeover_count"], 0)
+                    self.assertIn("你点了下一首", st["last_action"])
+                    # 被跳过的《麦恩莉》不进入 _failed_ids（它没坏）
+                    self.assertNotIn("x:麦恩莉", [str(k) for k in app.autodj._failed_ids])
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_scenario7_manual_next_burst_advances_queue_without_bombing(self):
+        """场景 7：用户连续快速点 3 次 next → 按队列顺序逐次推进（不重复推同一首），超过熔断上限后停止。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            app.autodj.max_manual_next_burst = 3
+            app.autodj.max_consecutive_takeovers = 5
+            calls = []
+            try:
+                app._lx_list_rows = [
+                    {"name": "麦恩莉", "singer": "方大同", "list_id": "default", "order": 10, "entry": {"list_ids": ["default"]}},
+                    {"name": "美人鱼", "singer": "林俊杰", "list_id": "default", "order": 20, "entry": {"list_ids": ["default"]}},
+                    {"name": "爱笑的眼睛", "singer": "林俊杰", "list_id": "default", "order": 30, "entry": {"list_ids": ["default"]}},
+                    {"name": "十年", "singer": "陈奕迅", "list_id": "default", "order": 40, "entry": {"list_ids": ["default"]}},
+                ]
+                app._lx_list_rows_ts = time.time()
+                col = FakeCollector({"status": "playing", "name": "麦恩莉", "singer": "方大同",
+                                     "duration": 288.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=6)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+                    app.autodj._last_takeover_ts = 0.0
+
+                    # 第 1 次 next：麦恩莉 → 美人鱼（列表顺序下一首）
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    app.autodj.evaluate_once(now=1002.0)
+                    self.assertEqual(len(calls), 1)
+                    # 第 2 次 next：用户对推荐曲不满意又点 next → 美人鱼 → 爱笑的眼睛
+                    col.latest.update({"status": "playing", "name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 0.5})
+                    app.autodj.evaluate_once(now=1005.0)
+                    self.assertEqual(len(calls), 2)
+                    # 第 3 次 next：爱笑的眼睛 → 十年
+                    col.latest.update({"status": "playing", "name": "十年", "singer": "陈奕迅", "duration": 205.0, "progress": 0.5})
+                    app.autodj.evaluate_once(now=1008.0)
+                    self.assertEqual(len(calls), 3)
+                    # 每次兑现的推荐曲都不同（严格按队列顺序推进，绝不重复推同一首）
+                    pushed_ids = [c[0][0]["track_id"] for c in calls]
+                    self.assertEqual(len(set(pushed_ids)), 3)
+                    self.assertEqual(app.autodj.manual_next_takeover_count, 3)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_scenario8_manual_next_boundaries_off_specific_pick_paused_and_dashboard(self):
+        """场景 8：Auto-DJ 关闭零干预；用户点选具体歌曲不接管；暂停态 next 不抢播；看板操作不误接管。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                app._lx_list_rows = [
+                    {"name": "麦恩莉", "singer": "方大同", "list_id": "default", "order": 10, "entry": {"list_ids": ["default"]}},
+                    {"name": "美人鱼", "singer": "林俊杰", "list_id": "default", "order": 20, "entry": {"list_ids": ["default"]}},
+                    {"name": "爱笑的眼睛", "singer": "林俊杰", "list_id": "default", "order": 30, "entry": {"list_ids": ["default"]}},
+                ]
+                app._lx_list_rows_ts = time.time()
+                col = FakeCollector({"status": "playing", "name": "麦恩莉", "singer": "方大同",
+                                     "duration": 288.0, "progress": 95.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    # a) Auto-DJ 关闭：手动 next 零干预（evaluate_once 直接返回 off）
+                    app.autodj.configure(enabled=False, scope="discover")
+                    app.autodj.stop()
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    st_off = app.autodj.evaluate_once(now=1002.0)
+                    self.assertEqual(st_off["phase"], "off")
+                    self.assertEqual(calls, [])
+
+                    # b) Auto-DJ 开启：用户在列表里点选具体歌曲（不是顺序下一首：麦恩莉 → 爱笑的眼睛，跳过了美人鱼）
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    col.latest.update({"status": "playing", "name": "麦恩莉", "singer": "方大同", "progress": 10.0})
+                    app.autodj.evaluate_once(now=2000.0)
+                    col.latest["progress"] = 95.0
+                    app.autodj.evaluate_once(now=2085.0)
+                    col.latest.update({"status": "playing", "name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 0.5})
+                    st_pick = app.autodj.evaluate_once(now=2086.0)
+                    self.assertEqual(calls, [])                        # 不接管，只跟随
+                    self.assertIn("跟随你刚点的", st_pick["last_action"])
+
+                    # c) 暂停态下点 next：洛雪切到下一首但保持 paused → 不抢播
+                    col.latest.update({"status": "paused", "name": "爱笑的眼睛", "progress": 20.0})
+                    app.autodj.evaluate_once(now=2100.0)
+                    app.tracker.current = {
+                        "play_id": "paused_next_pid", "key": (normalize_key("十年"), normalize_key("陈奕迅")),
+                        "track_id": "x:ten", "status": "paused", "listened": 0.0, "last_ts": 2102.0,
+                    }
+                    app._lx_list_rows = app._lx_list_rows + [
+                        {"name": "十年", "singer": "陈奕迅", "list_id": "default", "order": 40, "entry": {"list_ids": ["default"]}},
+                    ]
+                    col.latest.update({"status": "paused", "name": "十年", "singer": "陈奕迅", "duration": 205.0, "progress": 0.0})
+                    st_paused = app.autodj.evaluate_once(now=2102.0)
+                    self.assertEqual(calls, [])                        # 暂停态绝不抢播
+                    self.assertEqual(st_paused["phase"], "paused")
+
+                    # d) 看板「立即播放」绝不误判为手动 next
+                    app.tracker.current = None
+                    app.autodj._last_play_id = None
+                    col.latest.update({"status": "playing", "name": "麦恩莉", "singer": "方大同", "duration": 288.0, "progress": 10.0})
+                    app.autodj.evaluate_once(now=3000.0)
+                    st_now = app.autodj.action("play_now")
+                    dash_pushes = [c for c in calls if not c[1].get("play_later")]
+                    self.assertEqual(len(dash_pushes), 1)
+                    self.assertIn("autodj_now", dash_pushes[0][0][0]["strategy_id"])
+                    self.assertEqual(st_now["manual_next_takeover_count"], 0)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
 
 class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
     def test_scenario1_mid_song_error_pulse_slip_rescues_same_song_first(self):

@@ -175,6 +175,11 @@ class AutoDJController:
         self.error_slip_cooldown_seconds: float = max(0.0, float(acfg.get("error_slip_cooldown_seconds", 5.0)))
         self._last_error_slip_ts: float = 0.0
         self._last_stage4_ts: float = 0.0
+        # 用户手动点「下一首」→ 兑现成推荐队列下一首（manual next takeover）
+        self.manual_next_takeover_count: int = 0
+        self._last_manual_next_ts: float = 0.0
+        self._manual_next_burst: List[float] = []
+        self.max_manual_next_burst: int = max(1, int(acfg.get("max_manual_next_burst", 4)))
 
         self._load_state()
         if self.enabled:
@@ -952,6 +957,7 @@ class AutoDJController:
                 "prequeue_miss_count": self.prequeue_miss_count,
                 "takeover_count": self.takeover_count,
                 "error_slip_rescues": self._error_slip_rescues,
+                "manual_next_takeover_count": self.manual_next_takeover_count,
                 "source_alert": self._source_alert_locked(now_s),
                 "last_action": self.last_action,
                 "last_action_ts": self.last_action_ts,
@@ -1203,7 +1209,24 @@ class AutoDJController:
                     self.phase = "idle_noise"
                     self.phase_label = "静音中（安静等待）" if muted else "离开/空闲中（不打扰）"
                 elif status == "paused":
-                    if self._track_progress is not None:
+                    paused_key = (normalize_key(name), normalize_key(singer)) if name else None
+                    paused_play_id = (
+                        str(getattr(self.app.tracker, "current", None)["play_id"])
+                        if getattr(self.app.tracker, "current", None) is not None
+                        and getattr(self.app.tracker, "current", None).get("key") == paused_key and paused_key
+                        else (f"{paused_key[0]}|{paused_key[1]}|{round(duration, 1)}" if name and duration > 0 else None)
+                    )
+                    if name and paused_play_id is not None and paused_play_id != self._last_play_id:
+                        # 暂停态下用户点了下一首（洛雪切到新歌但仍 paused）：只跟随、不抢播，等用户按播放再按队列续播
+                        self._on_track_switched(
+                            paused_key, name, singer, None, paused_play_id, duration, progress, now, new_status="paused",
+                        )
+                        if self._track_progress is not None:
+                            self._track_progress["last_status"] = "paused"
+                            self._track_progress["was_playing"] = False
+                    elif self._track_progress is not None and (
+                        not name or tracks_equivalent(str(self._track_progress.get("title") or ""), str(self._track_progress.get("singer") or ""), name, singer)
+                    ):
                         self._track_progress["last_status"] = "paused"
                         self._track_progress["was_playing"] = False
                     self.phase = "paused"
@@ -1255,10 +1278,10 @@ class AutoDJController:
                         cur_track = self.app.catalog.lookup_key(name, singer)
                     current_tid = cur_track.id if cur_track is not None else (cur.get("track_id") if cur_matches else None)
 
-                    # 切歌检测（含预排接播、接管落地、中途报错抢救/接管、预排落空/30s 截断接管、以及尊重用户手切）
+                    # 切歌检测（含预排接播、接管落地、手动下一首兑现、中途报错抢救/接管、预排落空/30s 截断接管、以及尊重用户手选）
                     if play_id != self._last_play_id:
                         takeover_payload = self._on_track_switched(
-                            key, name, singer, current_tid, play_id, duration, progress, now,
+                            key, name, singer, current_tid, play_id, duration, progress, now, new_status=status,
                         )
                     else:
                         # 留在同一首歌恢复播放：若此前有过 error 脉冲，明确置为已自行恢复（零干预），且稳定播放 ≥15s 后清除旧 error_ts
@@ -1548,6 +1571,149 @@ class AutoDJController:
             return "trial_30s"
 
         return None
+
+    def _detect_manual_next_locked(
+        self,
+        prev: Optional[Dict[str, Any]],
+        prev_play_id: Optional[str],
+        key: Tuple[str, str],
+        current_tid: Optional[str],
+        singer: str,
+        now: float,
+        new_status: str,
+        slipped_is_list_track: bool = False,
+    ) -> bool:
+        """判定这次切歌是否为「用户手动点了下一首」：
+
+        洛雪 v2.12.7 源码核实（core/player/action.ts playNext）：UI 按钮 / 快捷键 / 媒体键 / 开放 API /skip-next
+        全部调用同一个 playNext()，且**第一优先级就是消费 tempPlayList[0]**，只有在稍后列表为空时才按列表顺序取歌。
+        因此「用户点下一首却滑到了试听列表里的下一首」⇔ 当时 tempPlayList 为空（我们尚未预排：歌曲还远离尾声窗口）。
+
+        判定条件：新歌是用户当前播放列表（default 试听列表）里紧邻的**列表顺序下一首**（点具体歌曲/拖进度条/随机播放
+        都不会正好落到顺序下一首），上一首在非尾声、无 error 脉冲、未自然播完，切换瞬间紧邻，
+        且新歌不是看板主动点播 / 不是预排曲 / 不是接管曲。
+        """
+        if not slipped_is_list_track:
+            return False
+        if prev is None or prev_play_id is None:
+            return False
+        if not prev.get("was_playing") or prev.get("last_status") not in ("playing", "paused"):
+            return False
+        if key == prev.get("key") or tracks_equivalent(
+            str(prev.get("title") or ""), str(prev.get("singer") or ""), key[0], singer or key[1],
+        ):
+            return False                                   # 单曲循环 / 重播：不算
+        prev_dur = float(prev.get("duration") or 0.0)
+        if prev_dur <= 0.0:
+            return False
+        last_prog = float(prev.get("last_progress") or 0.0)
+        last_ts = float(prev.get("last_ts") or now)
+        dt = max(0.0, now - last_ts)
+        # 尾声自然播完（预排曲未命中）走原有接管路径，不在此重复处理
+        projected = min(prev_dur, last_prog + min(dt, 30.0))
+        if (prev_dur - last_prog) <= 10.0 or (last_prog / prev_dur >= 0.85 and (prev_dur - projected) <= 10.0):
+            return False
+        # 30s 试听截断走原接管路径
+        if prev_dur > 60.0 and 24.0 <= last_prog <= 34.0 and dt <= 8.0:
+            return False
+        # 暂停态下点 next：洛雪会切到新歌但保持 paused → 不抢播，等用户按播放再按队列续播
+        if str(prev.get("last_status") or "") == "paused" and new_status == "paused":
+            return False
+        if dt > 12.0:
+            return False                                   # 切换与最后一次进度采样相隔太久：不像一次 next 点击
+        return True
+
+    def _is_next_in_playing_list_locked(
+        self, prev_tid: Optional[str], new_tid: Optional[str], prev_key: Tuple[str, str], new_key: Tuple[str, str],
+    ) -> bool:
+        """新歌是否正好是上一首在洛雪当前播放列表（default 试听列表）里的顺序下一首。
+
+        洛雪 v2.12.7 源码核实（dbService/modules/list/statements.ts）：列表顺序来自 my_list_music_info_order；
+        用户点「下一首」且稍后列表为空时 playNext() 按 togglePlayMethod 从当前列表取顺序下一首。
+        """
+        try:
+            rows, _src = self.app.load_lx_rows_for_lists()
+        except Exception:                                 # noqa: BLE001
+            return False
+        if not rows:
+            return False
+
+        def _row_key(row: Dict[str, Any]) -> Tuple[str, str]:
+            # rows 里是归一化后的键（已 normalize_key），tracks_equivalent 内部会再次 normalize_key（幂等）
+            return (normalize_key(str(row.get("name") or "")), normalize_key(str(row.get("singer") or "")))
+
+        prev_pos: Dict[str, int] = {}
+        new_pos: Dict[str, int] = {}
+        # 洛雪真实顺序：同一 listId 内按 my_list_music_info_order."order" 升序（见 dbService list/statements.ts），
+        # 而 playNext() 取的是“过滤掉已播放后的下一首”：因此比较的是排序后的相邻关系，而不是 order 数值差 1
+        by_list: Dict[str, List[Tuple[int, Tuple[str, str]]]] = {}
+        for row in rows:
+            lid = str(row.get("list_id") or (row.get("entry") or {}).get("list_ids", [""])[0] or "")
+            if not lid or lid == "temp":
+                continue
+            by_list.setdefault(lid, []).append((int(row.get("order") or 0), _row_key(row)))
+        for lid, items in by_list.items():
+            items.sort(key=lambda x: x[0])
+            for idx, (_pos, rk) in enumerate(items):
+                if tracks_equivalent(str(prev_key[0]), str(prev_key[1]), rk[0], rk[1]):
+                    prev_pos.setdefault(lid, idx)
+                if tracks_equivalent(str(new_key[0]), str(new_key[1]), rk[0], rk[1]):
+                    new_pos.setdefault(lid, idx)
+        for lid, p_idx in prev_pos.items():
+            n_idx = new_pos.get(lid)
+            if n_idx is not None and n_idx - p_idx == 1:
+                return True
+        return False
+
+    def _plan_manual_next_locked(
+        self,
+        *,
+        skipped_title: str,
+        skipped_play_id: str,
+        slipped_name: str,
+        slipped_tid: Optional[str],
+        now: float,
+    ) -> Optional[Dict[str, Any]]:
+        """把用户手动「下一首」兑现成推荐队列的下一首（不打断用户已选的具体歌曲，仅针对 next 滑入试听列表的场景）。"""
+        del slipped_tid  # 仅用于签名对齐：新滑入的试听列表曲目不需要任何处置
+        wall_now = time.time()
+        self._manual_next_burst = [t for t in self._manual_next_burst if (wall_now - t) <= 15.0]
+        self._manual_next_burst.append(wall_now)
+        if len(self._manual_next_burst) > self.max_manual_next_burst:
+            self.last_action = (
+                f"你连续点了 {len(self._manual_next_burst)} 次下一首，已暂停接管以免循环；"
+                "点「立即播放」可直接切到推荐队列队首"
+            )
+            self.last_action_ts = now
+            return None
+        if self._consecutive_takeovers >= self.max_consecutive_takeovers:
+            self.last_action = (
+                f"连续自动接管已达上限（{self.max_consecutive_takeovers} 次），已暂停接管（当前滑入《{slipped_name}》），请检查洛雪音源"
+            )
+            self.last_action_ts = now
+            return None
+        if self._last_takeover_ts > 0.0 and (now - self._last_takeover_ts) < 1.0:
+            return None                                   # 与上一次接管推送防打架（1s 最小间隔）
+        # 用户明确说“这首不要了”：被跳过的曲目不进入 _failed_ids（它没坏），仅由既有跳过语义处理
+        cand = self._pick_recovery_candidate_locked(now)
+        if cand is None:
+            self.last_action = "你点了下一首，但当前推荐队列暂无候选可接管"
+            self.last_action_ts = now
+            return None
+        push_item, attempt_meta = self._prepare_push(cand, play_later=False, strategy_prefix="autodj_manual_next")
+        return {
+            "cand": dict(cand),
+            "push_item": push_item,
+            "attempt_meta": attempt_meta,
+            "force_search": False,
+            "relaxed_search": False,
+            "is_same_song_rescue": False,
+            "is_manual_next": True,
+            "skipped_title": skipped_title,
+            "slipped_play_id": skipped_play_id,
+            "can_advance": True,
+            "action_text": f"你点了下一首 → 已接管播放推荐队列队首《{cand['title']} - {cand['singer']}》",
+        }
 
     def _plan_takeover_locked(
         self,
@@ -1854,9 +2020,12 @@ class AutoDJController:
                 self._error_pulse = None
                 self._consecutive_takeovers += 1
                 is_rescue = bool(plan.get("is_same_song_rescue", False))
+                is_manual_next = bool(plan.get("is_manual_next", False))
                 if is_rescue:
                     self.same_song_rescued_count += 1
                     self._error_slip_rescues += 1
+                elif is_manual_next:
+                    self.manual_next_takeover_count += 1
                 else:
                     self.takeover_count += 1
                 self._pending_takeover = {
@@ -1867,6 +2036,7 @@ class AutoDJController:
                     "slipped_play_id": plan["slipped_play_id"],
                     "can_advance": bool(plan.get("can_advance", False)),
                     "is_same_song_rescue": is_rescue,
+                    "is_manual_next": is_manual_next,
                 }
                 if not is_rescue:
                     self._push_history(tid)
@@ -1895,6 +2065,7 @@ class AutoDJController:
         duration: float,
         progress: float,
         now: float,
+        new_status: str = "playing",
     ) -> Optional[Dict[str, Any]]:
         prev = dict(self._track_progress) if self._track_progress is not None else None
         prev_play_id = self._last_play_id
@@ -1980,6 +2151,32 @@ class AutoDJController:
                 str(self._error_pulse.get("title") or ""), str(self._error_pulse.get("singer") or ""), name, singer,
             ):
                 self._error_pulse = None
+
+            if takeover_plan is None and slip_reason is None and not had_preq and not matched_head_unprequeued:
+                # 用户手动点「下一首」且洛雪稍后列表为空（尚未到尾声预排窗）→ 滑进了试听列表：
+                # 把这次 next 兑现成推荐队列的下一首（Auto-DJ 关闭时 evaluate_once 根本不会走到这里）
+                skipped_title = str((prev or {}).get("title") or "")
+                prev_key = (str((prev or {}).get("title") or ""), str((prev or {}).get("singer") or ""))
+                slipped_is_list_next = self._is_next_in_playing_list_locked(
+                    str((prev or {}).get("track_id") or ""), current_tid,
+                    (normalize_key(prev_key[0]), normalize_key(prev_key[1])), key,
+                )
+                if self._detect_manual_next_locked(
+                    prev, prev_play_id, key, current_tid, singer, now, new_status, slipped_is_list_track=slipped_is_list_next,
+                ):
+                    takeover_plan = self._plan_manual_next_locked(
+                        skipped_title=skipped_title,
+                        skipped_play_id=prev_play_id or "",
+                        slipped_name=name,
+                        slipped_tid=current_tid,
+                        now=now,
+                    )
+                    if takeover_plan is not None:
+                        self._active_prequeued_track = None
+                        self._prequeued_for_play_id = None
+                        self._pending_takeover = None
+                        self._playing_autodj_track = None
+                        self._context_track_id = current_tid
 
             if takeover_plan is None:
                 # 尊重用户手动切歌（或无可接管候选）：保持开启不退出，跟随新歌并在尾声续播
