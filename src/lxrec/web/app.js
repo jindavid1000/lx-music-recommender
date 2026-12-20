@@ -342,6 +342,8 @@ function renderAutoDJ(dj) {
       : "开启上方 Auto-DJ 后，将严格按此列表从第 1 首顺序自动续播（所见即所播）";
   }
 
+  renderRecentArtists(dj);
+
   const statBits = [];
   if (dj.queued_count) statBits.push(`已预排 ${dj.queued_count} 首`);
   if (dj.takeover_count) statBits.push(`自动接管 ${dj.takeover_count} 次`);
@@ -397,6 +399,35 @@ function renderAutoDJ(dj) {
       <button class="sm danger" onclick="autodjAction('dislike')" title="标记不想听（硬排除），移出队列并顺延下一首">✕ 不想听</button>
     </div>
   `;
+}
+
+function renderRecentArtists(dj) {
+  const el = document.getElementById("autodj-artists");
+  if (!el) return;
+  const recent = Array.isArray(dj.recent_artists) ? dj.recent_artists : [];
+  if (!recent.length) {
+    el.innerHTML = '<span class="muted">最近已播歌手：暂无播放 / 预排记录（听几首后这里会显示同歌手滚动窗口）</span>';
+    return;
+  }
+  const win = dj.artist_window || {};
+  const capped = new Set(win.capped || []);
+  const cooling = new Set(win.cooldown || []);
+  const chips = recent.map((a) => {
+    const names = Array.isArray(a.artists) && a.artists.length ? a.artists : [a.artist];
+    const isCapped = names.some((n) => capped.has(n));
+    const isCooling = !isCapped && names.some((n) => cooling.has(n));
+    const cls = isCapped ? "capped" : (isCooling ? "cooling" : "");
+    const title = isCapped
+      ? "滚动窗口内已达到同歌手上限，暂不进入推荐连播队列"
+      : (isCooling ? "刚播完 / 刚预排：冷却中，不领衔下一首" : "");
+    return `<span class="artist-chip ${cls}" title="${esc(title)}">${esc(a.artist)}${a.count > 1 ? ` <b>×${a.count}</b>` : ""}</span>`;
+  }).join("");
+  const rule = win.enabled
+    ? `同歌手上限跨刷新生效：最近 ${win.window_tracks} 首已播 / 已预排 + 当前队列内同一歌手 ≤ ${win.max_per_artist}` +
+      (Number(win.cooldown_slots) > 0 ? `；刚播完 / 刚预排的歌手 ${win.cooldown_slots} 首内不再出现在队首` : "")
+    : "";
+  el.innerHTML = `<span class="artist-strip-label">最近已播歌手</span>${chips}` +
+    (rule ? `<span class="muted rule">${esc(rule)}</span>` : "");
 }
 
 async function toggleAutoDJ() {

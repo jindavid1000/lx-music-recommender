@@ -370,6 +370,17 @@ def cmd_autodj(args: argparse.Namespace) -> int:
         print(f"  下一首（{tag}）：{nxt.get('title')} - {nxt.get('singer')}" + (f"  [{reasons}]" if reasons else ""))
     if data.get("takeover_count") or data.get("prequeue_miss_count"):
         print(f"  兜底统计：预排未命中 {data.get('prequeue_miss_count', 0)} 次 · 自动接管 {data.get('takeover_count', 0)} 次")
+    recent_artists = data.get("recent_artists") or []
+    win = data.get("artist_window") or {}
+    if recent_artists:
+        chips = " · ".join(f"{a.get('artist')}" + (f"×{a.get('count')}" if int(a.get("count") or 0) > 1 else "") for a in recent_artists)
+        print(f"  最近已播歌手：{chips}")
+        if win.get("enabled"):
+            print(f"  同歌手滚动窗口：最近 {win.get('window_tracks')} 首已播 / 已预排 + 当前队列内同一歌手 ≤ {win.get('max_per_artist')}"
+                  + (f"；刚播完 / 刚预排的歌手 {win.get('cooldown_slots')} 首内不再出现在队首" if int(win.get("cooldown_slots") or 0) > 0 else ""))
+            capped = win.get("capped") or []
+            if capped:
+                print(f"  已达上限（暂不进队列）：{'、'.join(capped)}")
     if data.get("last_action"):
         print(f"  最近动作：{data.get('last_action')}")
     return 0

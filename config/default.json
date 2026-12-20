@@ -199,7 +199,10 @@
     "context_blend_weight": 0.35,
     "takeover_cooldown_seconds": 8.0,
     "max_consecutive_takeovers": 3,
-    "relaxed_takeover_timeout_seconds": 8.0
+    "relaxed_takeover_timeout_seconds": 8.0,
+    "artist_window_tracks": 10,
+    "artist_cooldown_slots": 2,
+    "artist_window_ttl_minutes": 360
   },
   "dataset": {
     "seed": 20261205,

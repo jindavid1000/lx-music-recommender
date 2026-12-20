@@ -29,12 +29,14 @@ from .rec.audio_layer import feature_map, hash_tags
 from .rec.engine import Engine
 from .rec.rerank import (
     MIX_PRESETS,
+    ArtistWindow,
     MixProfile,
     RecContext,
     Recommendation,
     familiar_artists_from,
     is_new_artist_track,
     summarize_mix,
+    track_artist_keys,
 )
 from .signals.collector import Collector, PlayTracker
 from .signals.pipeline import SignalProcessor
@@ -1069,12 +1071,41 @@ class App:
                 bad.append(tid)
         return scope_excl + bad
 
+    def _artist_window_of(self, window_track_ids: Sequence[str], cooldown_track_ids: Sequence[str],
+                          skip_ids: Sequence[str] = ()) -> Optional[ArtistWindow]:
+        """把 Auto-DJ 维护的滚动窗口（已播 + 已预排曲目 id）与队首冷却名单翻译成重排约束（调用方须持有 self.lock）。
+
+        skip_ids：已在当前队列里的曲目（如锁定的已预排队首）——它们的歌手已由单批计数占位，这里跳过以免重复计。
+        """
+        if not window_track_ids and not cooldown_track_ids:
+            return None
+        skip = {str(t) for t in skip_ids if t}
+        seed: Dict[str, int] = {}
+        for tid in window_track_ids:
+            tid = str(tid or "")
+            if not tid or tid in skip:
+                continue
+            tr = self.catalog.get(tid)
+            if tr is None:
+                continue
+            for key in track_artist_keys(tr):
+                seed[key] = seed.get(key, 0) + 1
+        banned: Set[str] = set()
+        for tid in cooldown_track_ids:
+            tr = self.catalog.get(str(tid or ""))
+            if tr is not None:
+                banned.update(track_artist_keys(tr))
+        return ArtistWindow(seed_counts=seed, head_banned=banned)
+
     def compute_queue(self, view: Dict[str, Any], extra_exclude: Sequence[str], limit: Optional[int] = None,
-                      rng_seed: int = 0, current_track_id: Optional[str] = None
+                      rng_seed: int = 0, current_track_id: Optional[str] = None,
+                      window_track_ids: Sequence[str] = (), cooldown_track_ids: Sequence[str] = ()
                       ) -> Tuple[List[Dict[str, Any]], str, List[str]]:
         """按统一视图算一批有序候选（RecQueue 的计算回调；须由调用方在 self.lock 下执行）。
 
         rng_seed 固定时探索位可重现：同一份 view 反复读取不会“变脸”，只有新行为 / 刷新 / 改条件才换一批。
+        window_track_ids / cooldown_track_ids：Auto-DJ 的「已播 + 已预排」滚动窗口与队首冷却名单，
+        使同歌手上限与冷却跨刷新生效（不传则退回仅单批内生效）。
         """
         mode = str(view.get("mode") or "personalized")
         scope = str(view.get("scope") or "mixed")
@@ -1102,6 +1133,9 @@ class App:
             "familiar_artists": familiar_artists_from(self.catalog, pref),
             "scope": eff_scope,
             "existing_ids": list(view.get("existing_ids") or ()),
+            "artist_window": self._artist_window_of(
+                window_track_ids, cooldown_track_ids, skip_ids=list(view.get("existing_ids") or ()),
+            ),
         }
         if mode == "similar":
             query = self.engine.query_from_tracks(valid_seeds)
@@ -1763,6 +1797,7 @@ def make_handler(app: App):
                         record_impressions=True,
                         persist=True,
                     )
+                    artist_window = app.autodj.artist_window_status()
                     return self._send(200, {
                         "items": rows,
                         "note": note,
@@ -1777,6 +1812,8 @@ def make_handler(app: App):
                         "pinned_track_id": meta["pinned_track_id"],
                         "mix": app.mix_status(),
                         "mix_stats": app.mix_stats(rows),
+                        "recent_artists": artist_window["recent_artists"],
+                        "artist_window": artist_window["artist_window"],
                         "degraded": app.engine.audio.reason if app.engine.audio.degraded else "",
                     })
                 if url.path == "/api/preferences":

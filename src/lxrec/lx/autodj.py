@@ -41,6 +41,7 @@ from ..signals.rules import (
     EV_UNLIKE,
     explicit_event,
 )
+from ..rec.rerank import artist_display_map, track_artist_keys
 from . import pusher
 from .recqueue import MAX_LIMIT, VALID_MODES, VALID_SCOPES, RecQueue
 
@@ -174,7 +175,10 @@ class AutoDJController:
         self._queue_taste_version: int = -1
         self._queue_catalog_version: int = -1
         self._queue_mix_version: int = -1
-        self._recent_history: List[str] = []
+        # 已交付序列（预排 / 接播 / 立即播放 / 手动点播 / 播放结束），按时间顺序：(track_id, 逻辑时钟, 墙钟)。
+        # 最近 20 首用于队列排除；最近 artist_window_tracks 首构成「同歌手滚动窗口」。
+        self._recent_history: List[Tuple[str, float, float]] = []
+        self._eval_now: Optional[float] = None          # 当前队列计算所用的逻辑时钟（单测 / 回放可步进）
         self._rerolled_ids: set = set()
         self._dismissed_ids: set = set()
         self._failed_ids: Dict[str, float] = {}
@@ -191,8 +195,15 @@ class AutoDJController:
         self._last_manual_next_ts: float = 0.0
         self._manual_next_burst: List[float] = []
         self.max_manual_next_burst: int = max(1, int(acfg.get("max_manual_next_burst", 4)))
+        # 同歌手滚动窗口（跨刷新生效）：最近 artist_window_tracks 首已播 + 已预排 + 当前队列内，同一歌手不超过配方
+        # max_per_artist；刚交付 / 刚播完的歌手进入冷却，接下来 artist_cooldown_slots 首内不再出现在队首。
+        # 0 表示关闭对应约束；滚动窗口条目超过 artist_window_ttl_minutes 未再交付 / 播放则视为过期（0 = 不过期）。
+        self.artist_window_tracks: int = max(0, int(acfg.get("artist_window_tracks", 10)))
+        self.artist_cooldown_slots: int = max(0, int(acfg.get("artist_cooldown_slots", 2)))
+        self.artist_window_ttl_seconds: float = max(0.0, float(acfg.get("artist_window_ttl_minutes", 360))) * 60.0
 
         self._load_state()
+        self._restore_delivery_history()
         if self.enabled:
             self.phase = "waiting_playback"
             self.phase_label = "等待播放中"
@@ -281,6 +292,10 @@ class AutoDJController:
         rng_seed: int,
     ) -> Tuple[List[Dict[str, Any]], str, List[str]]:
         current_tid = self._current_track_id()
+        with self._lock:
+            # 同歌手滚动窗口 + 队首冷却：已播 / 已预排的歌手占用先于新队列占位（跨刷新生效）
+            window_ids = [tid for tid, _ts, _wall in self._delivery_window_locked()]
+            cooldown_ids = [tid for tid, _ts, _wall in self._cooldown_window_locked()]
         with self.app.lock:
             rows, note, scope_excl = self.app.compute_queue(
                 view,
@@ -288,6 +303,8 @@ class AutoDJController:
                 limit=limit_override,
                 rng_seed=rng_seed,
                 current_track_id=current_tid,
+                window_track_ids=window_ids,
+                cooldown_track_ids=cooldown_ids,
             )
             self.app._decorate_rows(rows)
         return rows, note, scope_excl
@@ -305,7 +322,7 @@ class AutoDJController:
         failed = self._prune_failed(now)
         excl = set(failed) | set(self._dismissed_ids) | {str(x) for x in extra_exclude if x}
         if include_recent:
-            excl.update(self._recent_history[-20:])
+            excl.update(tid for tid, _ts, _wall in self._recent_history[-20:])
         if include_rerolled:
             excl.update(self._rerolled_ids)
         if current_tid:
@@ -372,6 +389,7 @@ class AutoDJController:
     ) -> bool:
         if current_tid is None:
             current_tid = self._current_track_id()
+        self._eval_now = float(now)
         keep_id, keep_row = self._locked_head_info_locked(
             now, current_tid, preserve_prequeued=preserve_prequeued, preserve_pinned=preserve_pinned,
         )
@@ -419,23 +437,34 @@ class AutoDJController:
             return tid
         return ""
 
+    def _protected_head_ids_locked(self) -> set:
+        """补齐 / 校验队列时不得被「最近交付历史」误剔除的队首：已预排曲、仍为队首的 ghost、用户置顶曲。"""
+        protected: set = set()
+        if self._active_prequeued_track:
+            protected.add(str(self._active_prequeued_track.get("track_id") or ""))
+        protected.add(self._ghost_head_tid_locked())
+        if self.queue.pinned:
+            protected.add(str(self.queue.pinned))
+        protected.discard("")
+        return protected
+
     def _refill_queue_locked(self, now: float, *, current_tid: Optional[str] = None) -> bool:
         """保留现有队列前部顺序（不重排），剔除失效项后在尾部补齐空缺。"""
         if current_tid is None:
             current_tid = self._current_track_id()
-        # 保留已预排项 / 仍为队首的 ghost（若其未被排除），不让 _recent_history 把它误剔除
-        preq_tid = str(self._active_prequeued_track.get("track_id") or "") if self._active_prequeued_track else ""
-        protected_tid = preq_tid or self._ghost_head_tid_locked()
-        excl = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid) if t != protected_tid]
+        self._eval_now = float(now)
+        # 保留已预排项 / 仍为队首的 ghost / 用户置顶项（若其未被排除），不让 _recent_history 把它误剔除
+        protected = self._protected_head_ids_locked()
+        excl = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid) if t not in protected]
         changed = self.queue.refill(excl)
         if self.queue.head() is None and self._recent_history:
             excl_relax = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid, include_recent=False)
-                          if t != protected_tid]
+                          if t not in protected]
             changed = self.queue.refill(excl_relax) or changed
         if self.queue.head() is None and self._rerolled_ids:
             self._rerolled_ids.clear()
             excl_relax2 = [t for t in self._queue_exclusions_locked(
-                now, current_tid=current_tid, include_recent=False, include_rerolled=False) if t != protected_tid]
+                now, current_tid=current_tid, include_recent=False, include_rerolled=False) if t not in protected]
             changed = self.queue.refill(excl_relax2) or changed
         self._queue_taste_version = self.app.taste_version
         self._queue_catalog_version = self.app.catalog_version
@@ -458,9 +487,8 @@ class AutoDJController:
                 now, current_tid=current_tid, preserve_prequeued=True, preserve_pinned=True, rotate_explore=False,
             )
 
-        preq_tid = str(self._active_prequeued_track.get("track_id") or "") if self._active_prequeued_track else ""
-        protected_tid = preq_tid or self._ghost_head_tid_locked()
-        excl = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid) if t != protected_tid]
+        protected = self._protected_head_ids_locked()
+        excl = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid) if t not in protected]
         # 若队列中出现了刚失效/当前播放的歌或短于 limit，仅做无抖动尾部补齐
         pref = self.app.processor.pref
         hard_in_queue = [tid for tid in self.queue.track_ids() if pref.is_excluded(tid, now)]
@@ -610,9 +638,12 @@ class AutoDJController:
             self._rerolled_ids.clear()
             self.queue.unpin()
             old_preq = dict(self._active_prequeued_track) if self._active_prequeued_track else None
+            # 改主意即时一致：配方一换，队首按新配方重新挑选——旧预排曲已交付（在最近交付历史里）、不再参与竞选，
+            # 也不让它锁定在 #1；若新队首与旧预排不同，锁外立即以新队首顶替（旧曲记 ghost 待跳过）。
+            self._active_prequeued_track = None
             self._rebuild_queue_locked(
                 now,
-                preserve_prequeued=True,
+                preserve_prequeued=False,
                 preserve_pinned=False,
                 rotate_explore=True,
                 clear_impressions=True,
@@ -623,11 +654,13 @@ class AutoDJController:
             new_head_tid = str(head["track_id"]) if head else None
             supersede_old: Optional[Dict[str, Any]] = None
             if old_preq and new_head_tid and str(old_preq.get("track_id")) != new_head_tid:
-                # 队首确实变了（旧预排曲已失效/被范围剔除）→ 旧曲仍滞留洛雪待播队列，锁外以新队首立即顶替
+                # 队首变了 → 旧曲仍滞留洛雪待播队列，锁外以新队首立即顶替
                 supersede_old = old_preq
                 self._prequeued_for_play_id = None
-                if self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == str(old_preq.get("track_id")):
-                    self._active_prequeued_track = None
+            elif old_preq and new_head_tid:
+                # 新队首恰好仍是已预排的那首：保留预排标记，避免重复入队
+                self._active_prequeued_track = old_preq
+                self._sync_next_up_locked()
             preq_id = str(self._active_prequeued_track["track_id"]) if self._active_prequeued_track else None
             preq_at = self._active_prequeued_track.get("prequeued_at") if self._active_prequeued_track else None
             snap = self.queue.snapshot(prequeued_id=preq_id, prequeued_at=preq_at, enabled=self.enabled)
@@ -684,11 +717,9 @@ class AutoDJController:
                 }
                 self._active_prequeued_track = None
                 self._prequeued_for_play_id = None
-            if self.queue.has(tid):
-                self.queue.consume(tid)
-                self._push_history(tid)
-                self._refill_queue_locked(now, current_tid=tid)
-                changed = True
+            # 该曲刚被主动播放 = 一次交付：登记进滚动窗口；不在队列里时重建以满足同歌手上限，否则仅尾部补齐
+            self._after_delivery_locked(now, tid)
+            changed = True
         if changed:
             self.app.notify_stream()
 
@@ -1084,7 +1115,18 @@ class AutoDJController:
                 "source_alert": self._source_alert_locked(now_s),
                 "last_action": self.last_action,
                 "last_action_ts": self.last_action_ts,
-                "recent_history": list(self._recent_history[-15:]),
+                "recent_history": [tid for tid, _ts, _wall in self._recent_history[-15:]],
+                "recent_artists": self._recent_artists_locked(now_s),
+                "artist_window": self._artist_window_status_locked(now_s),
+            }
+
+    def artist_window_status(self) -> Dict[str, Any]:
+        """看板 / API 用：「最近已播歌手」与同歌手滚动窗口状态（只读，不触发队列重算）。"""
+        with self._lock:
+            now = time.time()
+            return {
+                "recent_artists": self._recent_artists_locked(now),
+                "artist_window": self._artist_window_status_locked(now),
             }
 
     # ---------- 用户快捷干预（顶部预告与底部列表共用同一动作） ----------
@@ -1279,9 +1321,7 @@ class AutoDJController:
                         str(cand.get("singer") or ""),
                         now,
                     )
-                    self._push_history(cand["track_id"])
-                    self.queue.consume(cand["track_id"])
-                    self._refill_queue_locked(now, current_tid=cand["track_id"])
+                    self._after_delivery_locked(now, cand["track_id"])
                     self.last_action = f"已立即播放：《{cand['title']} - {cand['singer']}》"
                 else:
                     err = (res_list[0].get("error") if res_list else "") or "无法拉起洛雪"
@@ -1361,7 +1401,7 @@ class AutoDJController:
             if opened:
                 self._record_attempt(cand["track_id"], attempt_meta)
                 self._playing_autodj_track = cand
-                self._push_history(cand["track_id"])
+                self._push_history(cand["track_id"], now)
                 self._supersede_target = dict(cand)
                 self._recent_manual_play = (
                     str(cand["track_id"]),
@@ -1762,7 +1802,7 @@ class AutoDJController:
                     self._prequeued_for_play_id = play_id
                     self._active_prequeued_track = dict(cand)
                     self._prequeued_flash_failed = None
-                    self._push_history(cand["track_id"])
+                    self._push_history(cand["track_id"], now)      # 已预排 = 已交付：立即登记，刷新后不再成为队首
                     self.queued_count += 1
                     self.queue.bump_revision()
                     self._sync_next_up_locked()
@@ -2452,9 +2492,7 @@ class AutoDJController:
                     "is_manual_next": is_manual_next,
                 }
                 if not is_rescue:
-                    self._push_history(tid)
-                    self.queue.consume(tid)
-                    self._refill_queue_locked(now, current_tid=tid)
+                    self._after_delivery_locked(now, tid)
                 self.phase = "recovering"
                 self.phase_label = f"已抢救重播《{cand['title']}》" if is_rescue else f"已接管播放《{cand['title']}》"
                 self.last_action = plan["action_text"]
@@ -2530,10 +2568,10 @@ class AutoDJController:
             self._context_track_id = current_tid
             if preq_tid:
                 self.queue.consume(preq_tid)
-                self._push_history(preq_tid)
+                self._push_history(preq_tid, now)
             if current_tid and current_tid != preq_tid:
                 self.queue.consume(current_tid)
-                self._push_history(current_tid)
+                self._push_history(current_tid, now)
             self._refill_queue_locked(now, current_tid=current_tid)
             self.last_action = f"已无缝接播：《{name} - {singer}》"
             self.last_action_ts = now
@@ -2548,10 +2586,10 @@ class AutoDJController:
             self._context_track_id = current_tid or tk_tid
             if tk_tid:
                 self.queue.consume(tk_tid)
-                self._push_history(tk_tid)
+                self._push_history(tk_tid, now)
             if current_tid and current_tid != tk_tid:
                 self.queue.consume(current_tid)
-                self._push_history(current_tid)
+                self._push_history(current_tid, now)
             self._refill_queue_locked(now, current_tid=current_tid)
             self.last_action = f"已自动接管开播：《{name} - {singer}》"
             self.last_action_ts = now
@@ -2646,13 +2684,17 @@ class AutoDJController:
             if takeover_plan is None:
                 # 尊重用户手动切歌（或无可接管候选）：保持开启不退出，跟随新歌并在尾声续播
                 self._context_track_id = current_tid
-                if current_tid and self.queue.consume(current_tid):
-                    self._refill_queue_locked(now, current_tid=current_tid)
-                elif had_preq:
+                if current_tid and self.queue.is_initialized():
+                    # 新开播的曲目计入滚动窗口：本就在队列里 → 并集不变仅尾部补齐；列表外手选 → 重建以重新满足同歌手上限
+                    self._after_delivery_locked(now, current_tid)
+                elif current_tid:
+                    # 队列尚未初始化（重启后的首个播放实例）：先登记交付，再初始化队列，窗口里才不会漏掉正在播的这位歌手
+                    self._push_history(current_tid, now)
+                if had_preq:
                     self.queue.bump_revision()
-                    self._sync_next_up_locked()
-                elif not self.queue.is_initialized():
+                if not self.queue.is_initialized():
                     self._ensure_queue_locked(now, current_tid=current_tid)
+                self._sync_next_up_locked()
                 if was_tracking and slip_reason is None:
                     self.last_action = f"跟随你刚点的《{name}》，新歌稳定开播后将按队列续播"
                     if user_cleared_temp:
@@ -2784,8 +2826,11 @@ class AutoDJController:
                             float(ev.get("ts") or now),
                             now,
                         )
-                    if tid and self.queue.consume(tid):
-                        queue_changed = True
+                    if tid:
+                        # 已播 = 已交付：无论是否 Auto-DJ 推的，都进入滚动窗口（同歌手上限 / 队首冷却跨刷新生效）
+                        self._push_history(tid, float(ev.get("ts") or now), heard=True)
+                        if self.queue.consume(tid):
+                            queue_changed = True
                     had_taste_shift = True
                     should_wake = True
 
@@ -2989,9 +3034,7 @@ class AutoDJController:
                     self._last_recovered = (cand["track_id"], now2)
                     self._last_stage4_ts = now2
                     self._playing_autodj_track = cand
-                    self._push_history(cand["track_id"])
-                    self.queue.consume(cand["track_id"])
-                    self._refill_queue_locked(now2, current_tid=cand["track_id"])
+                    self._after_delivery_locked(now2, cand["track_id"])
 
                 res_list = self.app.push([push_item], play_later=False)
                 opened = bool(res_list and res_list[0].get("opened"))
@@ -3043,11 +3086,175 @@ class AutoDJController:
             self._failed_ids.pop(tid, None)
         return set(self._failed_ids.keys())
 
-    def _push_history(self, track_id: str) -> None:
-        self._recent_history = [t for t in self._recent_history if t != track_id]
-        self._recent_history.append(track_id)
+    # ---------- 已交付序列 / 同歌手滚动窗口 ----------
+    def _push_history(self, track_id: str, now: Optional[float] = None, *, heard: bool = False) -> None:
+        """登记一次交付或播放（预排 / 接播 / 立即播放 / 手动点播 / 播放结束）。
+
+        条目位置 = 该曲目首次交付 / 开播的先后：再次交付（如预排曲接播、重播）移到末尾，而播放结束（heard=True）
+        只刷新时间戳、不改变位置——否则上一首的 play_end 事件会排到刚预排的队首之后，
+        「刚预排 / 刚播完的歌手冷却」与滚动窗口的顺序就会被打乱。"""
+        tid = str(track_id or "")
+        if not tid:
+            return
+        wall = time.time()
+        ts = float(now) if now is not None else wall
+        for idx, h in enumerate(self._recent_history):
+            if h[0] == tid:
+                if heard:
+                    self._recent_history[idx] = (tid, ts, wall)
+                else:
+                    del self._recent_history[idx]
+                    self._recent_history.append((tid, ts, wall))
+                break
+        else:
+            self._recent_history.append((tid, ts, wall))
         if len(self._recent_history) > 30:
             self._recent_history = self._recent_history[-30:]
+
+    def _entry_expired(self, entry: Tuple[str, float, float], now: Optional[float]) -> bool:
+        """滚动窗口条目是否过期：逻辑时钟与墙钟都超过 TTL 才算过期（单测 / 回放可步进逻辑时钟而不受墙钟干扰）。"""
+        ttl = float(self.artist_window_ttl_seconds)
+        if ttl <= 0:
+            return False
+        _tid, ts, wall_ts = entry
+        wall_now = time.time()
+        logic_now = float(now) if now is not None else (float(self._eval_now) if self._eval_now is not None else wall_now)
+        return (wall_now - wall_ts > ttl) and (logic_now - ts > ttl)
+
+    def _fresh_history_locked(self, now: Optional[float] = None) -> List[Tuple[str, float, float]]:
+        return [h for h in self._recent_history if not self._entry_expired(h, now)]
+
+    def _delivery_window_locked(self, now: Optional[float] = None) -> List[Tuple[str, float, float]]:
+        """滚动窗口：最近 artist_window_tracks 首未过期的已交付曲目（旧 → 新）。"""
+        n = int(self.artist_window_tracks)
+        if n <= 0:
+            return []
+        return self._fresh_history_locked(now)[-n:]
+
+    def _cooldown_window_locked(self, now: Optional[float] = None) -> List[Tuple[str, float, float]]:
+        """队首冷却：最近 artist_cooldown_slots 首已交付曲目的歌手不得领衔下一批（旧 → 新）。"""
+        k = int(self.artist_cooldown_slots)
+        if k <= 0:
+            return []
+        return self._fresh_history_locked(now)[-k:]
+
+    def _after_delivery_locked(self, now: float, tid: str) -> bool:
+        """一次交付后的队列同步：该曲目本就在队列里 → 队列与滚动窗口的并集不变，仅尾部补齐（顺序不抖动）；
+        不在队列里（用户手选 / 列表外点播）且滚动窗口生效时 → 窗口新增了歌手占用，平滑重建以重新满足同歌手上限
+        （窗口与冷却都关闭时保持旧行为：仅尾部补齐）。"""
+        self._push_history(tid, now)
+        changed = self.queue.consume(tid)
+        window_active = (self.artist_window_tracks > 0 or self.artist_cooldown_slots > 0)
+        if changed or not window_active:
+            self._refill_queue_locked(now, current_tid=tid)
+        else:
+            self._rebuild_queue_locked(now, current_tid=tid, preserve_prequeued=True, preserve_pinned=True)
+        return changed
+
+    def _restore_delivery_history(self) -> None:
+        """重启后从事件库恢复「已播 + 已预排」滚动窗口（运行期状态不落盘，事件库才是单一真相源）：
+        取 TTL 内的 Auto-DJ 推送记录与播放结束事件，按时间合并。否则重启后窗口清空，队首会立刻回到最近霸屏的歌手。"""
+        store = getattr(self.app, "store", None)
+        if store is None or not hasattr(store, "load_pushes"):
+            return
+        ttl = float(self.artist_window_ttl_seconds)
+        now = time.time()
+        try:
+            pushes = store.load_pushes(since=(now - ttl) if ttl > 0 else None)
+            events = store.load_events(since=(now - ttl) if ttl > 0 else None)
+        except Exception:                                 # noqa: BLE001 - 恢复失败不影响启动
+            return
+        entries: List[Tuple[str, float]] = []
+        for row in pushes:
+            if not str(row.get("strategy_id") or "").startswith("autodj"):
+                continue
+            tid = str(row.get("track_id") or "")
+            if tid:
+                entries.append((tid, float(row.get("ts") or 0)))
+        for ev in events:
+            if ev.get("type") != EV_PLAY_END:
+                continue
+            if float(ev.get("listened") or 0) <= 0 and float(ev.get("wall") or 0) < 3.0:
+                continue                                # 瞬间报错 / 极短闪过：并没真正听到
+            tid = str(ev.get("track_id") or "")
+            if tid:
+                entries.append((tid, float(ev.get("ts") or 0)))
+        first_ts: Dict[str, float] = {}
+        last_ts: Dict[str, float] = {}
+        for tid, ts in sorted(entries, key=lambda e: (e[1], e[0])):
+            first_ts.setdefault(tid, ts)
+            last_ts[tid] = ts
+        with self.app.lock:
+            known = {tid for tid in first_ts if self.app.catalog.get(tid) is not None}
+        # 位置按首次交付 / 开播时间，时间戳取最近一次（供 TTL 判断），与运行期 _push_history 的顺序语义一致
+        hist = [(tid, last_ts[tid], last_ts[tid]) for tid, ts in sorted(first_ts.items(), key=lambda kv: kv[1]) if tid in known]
+        self._recent_history = hist[-30:]
+
+    def _recent_artists_locked(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """看板「最近已播歌手」：滚动窗口内按最近交付去重的歌手（新 → 旧）及窗口内出现次数。"""
+        out: List[Dict[str, Any]] = []
+        seen: Dict[str, int] = {}
+        with self.app.lock:
+            for tid, _ts, wall_ts in reversed(self._delivery_window_locked(now)):
+                tr = self.app.catalog.get(tid)
+                if tr is None:
+                    continue
+                label = tr.artist_name or tid
+                if label in seen:
+                    out[seen[label]]["count"] += 1
+                    continue
+                seen[label] = len(out)
+                names = artist_display_map(tr)
+                out.append({
+                    "artist": label,
+                    "artists": [names.get(k, label) for k in track_artist_keys(tr)] or [label],   # 合作曲逐个歌手（展示名）
+                    "count": 1, "track_id": tid, "title": tr.title, "ts": wall_ts,
+                })
+        return out
+
+    def _artist_window_status_locked(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """看板 / API 用：滚动窗口配置、窗口内与当前队列的歌手占用、冷却中与已达上限的歌手。"""
+        n = int(self.artist_window_tracks)
+        cap = int(getattr(getattr(self.app, "mix", None), "max_per_artist", 0) or 0)
+        window = self._delivery_window_locked(now)
+        window_counts: Dict[str, int] = {}
+        display: Dict[str, str] = {}
+        with self.app.lock:
+            for tid, _ts, _wall in window:
+                tr = self.app.catalog.get(tid)
+                if tr is None:
+                    continue
+                names = artist_display_map(tr)
+                for key in track_artist_keys(tr):
+                    window_counts[key] = window_counts.get(key, 0) + 1
+                    display.setdefault(key, names.get(key, tr.artist_name or key))
+            queue_counts: Dict[str, int] = {}
+            for row in self.queue.items:
+                tr = self.app.catalog.get(str(row.get("track_id") or ""))
+                if tr is None:
+                    continue
+                names = artist_display_map(tr)
+                for key in track_artist_keys(tr):
+                    queue_counts[key] = queue_counts.get(key, 0) + 1
+                    display.setdefault(key, names.get(key, tr.artist_name or key))
+        cooldown_keys: set = set()
+        with self.app.lock:
+            for tid, _ts, _wall in self._cooldown_window_locked(now):
+                tr = self.app.catalog.get(tid)
+                if tr is not None:
+                    cooldown_keys.update(track_artist_keys(tr))
+        name_of = lambda k: display.get(k, k)  # noqa: E731
+        return {
+            "enabled": n > 0 and cap > 0,
+            "window_tracks": n,
+            "cooldown_slots": int(self.artist_cooldown_slots),
+            "ttl_minutes": round(float(self.artist_window_ttl_seconds) / 60.0, 1),
+            "max_per_artist": cap,
+            "window_counts": {name_of(k): v for k, v in window_counts.items()},
+            "queue_counts": {name_of(k): v for k, v in queue_counts.items()},
+            "cooldown": [name_of(k) for k in sorted(cooldown_keys)],
+            "capped": [name_of(k) for k, v in window_counts.items() if cap > 0 and v >= cap],
+        }
 
     def _to_push_item(self, cand: Dict[str, Any], strategy_prefix: str = "autodj") -> Dict[str, Any]:
         return {

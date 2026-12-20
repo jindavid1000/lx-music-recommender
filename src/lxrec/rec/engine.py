@@ -16,7 +16,7 @@ from ..linalg import Vector, mean_vector, norm
 from .audio_layer import AudioLayer, feature_map
 from .cf_layer import CFLayer, sparse_cosine
 from .fusion import fuse
-from .rerank import MixProfile, Recommendation, RecContext, rerank
+from .rerank import ArtistWindow, MixProfile, Recommendation, RecContext, rerank
 from .tag_layer import TagLayer
 
 
@@ -197,7 +197,8 @@ class Engine:
                   weights: Optional[Dict[str, float]] = None, exclude: Iterable[str] = (),
                   now: Optional[float] = None, epsilon: Optional[float] = None,
                   mix: Optional[MixProfile] = None, familiar_artists: Optional[Set[str]] = None,
-                  scope: str = "mixed", existing_ids: Sequence[str] = ()) -> List[Recommendation]:
+                  scope: str = "mixed", existing_ids: Sequence[str] = (),
+                  artist_window: Optional[ArtistWindow] = None) -> List[Recommendation]:
         """layers=[] 时退化为“仅热度”基线（用于对照）。"""
         now = time.time() if now is None else now
         ls = self.layer_scores(query, layers)
@@ -208,13 +209,15 @@ class Engine:
             fused = {tid: 1.0 for tid in self.catalog.ids()}
         return self._finish(fused, parts, n, ctx, rng, exclude, now, epsilon, ls,
                             priority=self._priority(query, ls, fused, exclude),
-                            mix=mix, familiar_artists=familiar_artists, scope=scope, existing_ids=existing_ids)
+                            mix=mix, familiar_artists=familiar_artists, scope=scope, existing_ids=existing_ids,
+                            artist_window=artist_window)
 
     def popularity_only(self, n: int = 10, ctx: Optional[RecContext] = None,
                         exclude: Iterable[str] = (), rng: Optional[random.Random] = None,
                         now: Optional[float] = None,
                         mix: Optional[MixProfile] = None, familiar_artists: Optional[Set[str]] = None,
-                        scope: str = "mixed", existing_ids: Sequence[str] = ()) -> List[Recommendation]:
+                        scope: str = "mixed", existing_ids: Sequence[str] = (),
+                        artist_window: Optional[ArtistWindow] = None) -> List[Recommendation]:
         """热度榜基线：同样的重排约束，便于公平对照。
 
         没有任何热度数据时（真实模式刚导入的洛雪曲库全是 0），按目录顺序给候选，
@@ -223,7 +226,8 @@ class Engine:
         scores = dict(self.popularity) or {tid: 1.0 for tid in self.catalog.ids()}
         return self._finish(scores, {tid: {"popularity": v} for tid, v in scores.items()},
                             n, ctx, rng, exclude, now, 0.0, {}, priority=[],
-                            mix=mix, familiar_artists=familiar_artists, scope=scope, existing_ids=existing_ids)
+                            mix=mix, familiar_artists=familiar_artists, scope=scope, existing_ids=existing_ids,
+                            artist_window=artist_window)
 
     def random(self, n: int = 10, rng: Optional[random.Random] = None, ctx: Optional[RecContext] = None,
                exclude: Iterable[str] = (), now: Optional[float] = None) -> List[Recommendation]:
@@ -240,14 +244,15 @@ class Engine:
                 now: float, epsilon: Optional[float], ls: Dict[str, Dict[str, float]],
                 strategy: Optional[str] = None, priority: Optional[Sequence[Tuple[str, str]]] = None,
                 mix: Optional[MixProfile] = None, familiar_artists: Optional[Set[str]] = None,
-                scope: str = "mixed", existing_ids: Sequence[str] = ()
+                scope: str = "mixed", existing_ids: Sequence[str] = (),
+                artist_window: Optional[ArtistWindow] = None
                 ) -> List[Recommendation]:
         active = [name for name in ls if ls[name]] if strategy is None else [strategy]
         if not strategy:
             strategy = "fusion[" + "+".join(active) + "]" if active else "popularity"
         recs = rerank(self.catalog, fused, n, self.cfg, ctx, self.diversity, rng, exclude, now,
                       strategy, epsilon, priority, mix=mix, familiar_artists=familiar_artists,
-                      scope=scope, existing_ids=existing_ids)
+                      scope=scope, existing_ids=existing_ids, artist_window=artist_window)
         for rec in recs:
             rec.parts = {k: v for k, v in (parts.get(rec.track_id) or {}).items()}
         return recs

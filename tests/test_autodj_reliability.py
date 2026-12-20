@@ -1380,10 +1380,12 @@ class TestPrequeueOnStartAndStaleHandling(unittest.TestCase):
             app.autodj.poll_seconds = 60.0
             calls = []
             try:
+                # 列表顺序：《爱笑的眼睛》→《美人鱼》（当前）→《江南》。上一首 / 点选的都是曲库歌：
+                # discover 范围的队列里不会出现它们，也就不会恰好等于已预排的队首（队首冷却会让队首避开正在播的林俊杰）。
                 app._lx_list_rows = [
-                    {"name": "你还要我怎样", "singer": "薛之谦", "list_id": "default", "order": 10, "entry": {"list_ids": ["default"]}},
+                    {"name": "爱笑的眼睛", "singer": "林俊杰", "list_id": "default", "order": 10, "entry": {"list_ids": ["default"]}},
                     {"name": "美人鱼", "singer": "林俊杰", "list_id": "default", "order": 20, "entry": {"list_ids": ["default"]}},
-                    {"name": "爱笑的眼睛", "singer": "林俊杰", "list_id": "default", "order": 30, "entry": {"list_ids": ["default"]}},
+                    {"name": "江南", "singer": "林俊杰", "list_id": "default", "order": 30, "entry": {"list_ids": ["default"]}},
                 ]
                 app._lx_list_rows_ts = time.time()
                 col = FakeCollector({"status": "playing", "name": "美人鱼", "singer": "林俊杰",
@@ -1401,7 +1403,7 @@ class TestPrequeueOnStartAndStaleHandling(unittest.TestCase):
                     self.assertEqual(st0["prequeued_track_id"], x_tid)
 
                     # 点「上一首」切到列表顺序上一首：洛雪 playPrev 不清空稍后列表 → 保留预排、不重复推
-                    col.latest.update({"name": "你还要我怎样", "singer": "薛之谦", "duration": 200.0, "progress": 1.0})
+                    col.latest.update({"name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 1.0})
                     st_prev = app.autodj.evaluate_once(now=1010.0)
                     self.assertEqual(len(calls), 1)
                     self.assertEqual(st_prev["prequeued_track_id"], x_tid)
@@ -1410,8 +1412,8 @@ class TestPrequeueOnStartAndStaleHandling(unittest.TestCase):
                     app.autodj.evaluate_once(now=1025.0)
                     self.assertEqual(len(calls), 1)
 
-                    # 在列表点选非相邻的《爱笑的眼睛》：洛雪 playList 清空稍后列表 → 旧预排不作 ghost
-                    col.latest.update({"name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 1.0})
+                    # 在列表点选非相邻的《江南》：洛雪 playList 清空稍后列表 → 旧预排不作 ghost
+                    col.latest.update({"name": "江南", "singer": "林俊杰", "duration": 267.0, "progress": 1.0})
                     st_pick = app.autodj.evaluate_once(now=1030.0)
                     self.assertEqual(len(calls), 1)
                     self.assertIsNone(st_pick["prequeued_track_id"])

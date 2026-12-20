@@ -7,6 +7,9 @@
    反复读取或 SSE 同步绝不会因为探索位抖动导致列表“变脸”。
 3. 队首唯一一致：`head()` 永远等于 `items[0]`（若队列非空）。用户点「设为下一首」会把该曲目直接置顶到 `items[0]`，
    确保 `autodj.next_up.track_id == recommendations.items[0].track_id` 恒成立。
+   已预排进洛雪稍后列表的队首（或用户置顶的队首）在任何重建 / 补齐中都锁定在 `items[0]`：它已作为「已交付」进入最近交付历史，
+   所以同时出现在排除集里属正常情况 —— 重建时只把它从**新候选**里排除，绝不能因此把它挤下队首，
+   否则看板第 1 首会与洛雪实际接播的曲目不一致（锁定项的有效性由调用方校验）。
 4. 平滑顺延与尾部补齐：队首被消费（接播/立即播放）、跳过、或任意曲目被标记不喜欢时，立即移出队列并让后续曲目
    顺位前移，仅在尾部补齐空缺位，不打乱已看好的待播顺序。
 
@@ -171,8 +174,10 @@ class RecQueue:
             else:
                 seed = self._explore_seed
             locked = dict(keep_row) if keep_row is not None else (self.take(keep_head) if keep_head else None)
-            if locked is not None and str(locked.get("track_id")) in set(excl_list):
+            if locked is not None and not str(locked.get("track_id") or ""):
                 locked = None
+            # 锁定队首（已预排 / 已置顶）即便同时出现在排除集（已交付历史）里也保留在 items[0]：
+            # 排除集只约束新候选；它的有效性（未被不喜欢 / 未失效 / 不是当前播放曲）已由调用方校验。
             need = max(0, view["limit"] - (1 if locked is not None else 0))
             if locked is not None:
                 excl_list = list(dict.fromkeys(excl_list + [str(locked["track_id"])]))

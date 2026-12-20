@@ -212,6 +212,38 @@ def is_new_artist_track(track: Optional[Track], familiar_artists: Set[str]) -> b
     return bool(keys) and not any(k in familiar_artists for k in keys)
 
 
+def artist_display_map(track: Optional[Track]) -> Dict[str, str]:
+    """歌手归一化键 → 展示名：合作曲按参与歌手逐个映射并保留原始写法（含标题里的 feat./with 嘉宾），
+    供看板「最近已播歌手」、滚动窗口统计与配方分布统计使用；每个键只映射到自己，绝不会把嘉宾算到主打歌手头上。"""
+    if track is None:
+        return {}
+    out: Dict[str, str] = {}
+    for part in _ARTIST_SPLIT_RX.split(track.artist_name or ""):
+        part = part.strip()
+        key = normalize_key(to_simplified(part))
+        if key and part:
+            out.setdefault(key, part)
+    for m in _TITLE_FEAT_RX.finditer(track.title or ""):
+        for part in _ARTIST_SPLIT_RX.split(m.group(1)):
+            part = part.strip()
+            key = normalize_key(to_simplified(part))
+            if key and part:
+                out.setdefault(key, part)
+    return out
+
+
+@dataclass
+class ArtistWindow:
+    """跨刷新生效的「同歌手滚动窗口」约束（由 Auto-DJ 维护的已播 / 已预排序列生成）。
+
+    seed_counts：滚动窗口内各歌手（归一化键，合作曲拆分计数）已出现次数，与本次新生成的队列合计不得超过
+    配方的 max_per_artist（即「最近 N 首已播 + 已预排 + 当前队列内同一歌手不超过配方上限」）；
+    head_banned：刚交付 / 刚播完、处于冷却中的歌手，候选充足时不得出现在新生成队列的第 1 首。
+    """
+    seed_counts: Dict[str, int] = field(default_factory=dict)
+    head_banned: Set[str] = field(default_factory=set)
+
+
 def summarize_mix(
     rows: Sequence[Dict[str, Any]],
     catalog: Catalog,
@@ -238,11 +270,11 @@ def summarize_mix(
             if is_new_artist_track(tr, familiar_artists):
                 new_artists += 1
             keys = track_artist_keys(tr)
-            raw_parts = [p.strip() for p in _ARTIST_SPLIT_RX.split(to_simplified(tr.artist_name or "")) if p.strip()]
-            for idx, k in enumerate(keys):
+            names = artist_display_map(tr)
+            for k in keys:
                 artist_counts[k] += 1
                 if k not in artist_display:
-                    artist_display[k] = raw_parts[idx] if idx < len(raw_parts) else (tr.artist_name or k)
+                    artist_display[k] = names.get(k, k)
             if keys:
                 primary_artists.add(keys[0])
         else:
@@ -473,8 +505,11 @@ def _interleave_recs(
     catalog: Catalog,
     max_consecutive: int,
     prefer_discover_first: bool = True,
+    head_banned: Optional[Set[str]] = None,
 ) -> List[Recommendation]:
-    """将主推荐与探索位平滑编排：按新旧歌占比自然交替（高新歌配方由发现新歌领衔、怀旧配方由曲库领衔）、避免同歌手相邻、探索位均匀穿插。"""
+    """将主推荐与探索位平滑编排：按新旧歌占比自然交替（高新歌配方由发现新歌领衔、怀旧配方由曲库领衔）、避免同歌手相邻、探索位均匀穿插。
+
+    head_banned：处于冷却中的歌手（刚交付 / 刚播完）；第 1 首在候选允许时避开他们，避免「上一首刚是他、下一首又是他」。"""
     disc_pool = sorted(
         [r for r in main_recs if catalog.get(r.track_id) is not None and catalog.get(r.track_id).origin == "discover"],
         key=lambda r: (-r.score, r.track_id),
@@ -486,17 +521,25 @@ def _interleave_recs(
 
     ordered_main: List[Recommendation] = []
     last_keys: Set[str] = set()
+    first_pick = True
 
     def pop_best_non_consecutive(pool: List[Recommendation]) -> Optional[Recommendation]:
+        nonlocal first_pick
         if not pool:
             return None
         pick_idx = 0
+        avoid: Set[str] = set()
+        if first_pick and head_banned:
+            avoid |= set(head_banned)             # 队首冷却：刚交付 / 刚播完的歌手不领衔
         if max_consecutive < 2 and last_keys:
+            avoid |= last_keys
+        if avoid:
             for i, rec in enumerate(pool):
                 ks = set(track_artist_keys(catalog.get(rec.track_id)))
-                if not (ks & last_keys):
+                if not (ks & avoid):
                     pick_idx = i
                     break
+        first_pick = False
         return pool.pop(pick_idx)
 
     if disc_pool and lib_pool:
@@ -580,13 +623,21 @@ def _rerank_with_mix(
     familiar_artists: Set[str],
     scope: str,
     existing_ids: Sequence[str],
+    artist_window: Optional[ArtistWindow] = None,
 ) -> List[Recommendation]:
-    """按 MixProfile 配额重排：精确分配新旧歌比例、陌生歌手硬席位、跨子流派探索位，且全批严守同歌手上限（含合作曲）。"""
+    """按 MixProfile 配额重排：精确分配新旧歌比例、陌生歌手硬席位、跨子流派探索位，且全批严守同歌手上限（含合作曲）。
+
+    传入 artist_window 时同歌手上限从「单批」扩展到「滚动窗口」：窗口内已播 / 已预排的歌手计数先于本批占位，
+    本批新选曲目与窗口合计不得超过 max_per_artist；若因此候选不足以填满本批（小曲库 / 单歌手占比极高），
+    再放宽窗口计数补齐（仍严守单批上限），绝不留空位。"""
     order = sorted(scores, key=lambda t: (-scores[t], t))
     cap_pool = int(cfg.get("rec.candidate_pool", 300))
     lam = float(cfg.get("rec.mmr_lambda", 0.7))
     max_consec = int(cfg.get("rec.max_consecutive_same_artist", 1))
     artist_max = int(mix.max_per_artist)
+    window_counts: Counter = Counter(dict(artist_window.seed_counts) if artist_window is not None else {})
+    head_banned: Set[str] = set(artist_window.head_banned) if artist_window is not None else set()
+    strict_window = bool(window_counts)
 
     # 预计算艺人键、来源与陌生歌手标记
     akeys: Dict[str, Tuple[str, ...]] = {}
@@ -675,7 +726,11 @@ def _rerank_with_mix(
         ks = akeys.get(tid)
         if not ks:
             return True
-        return all(artist_counts[k] < artist_max for k in ks)
+        if any(artist_counts[k] >= artist_max for k in ks):
+            return False                               # 单批上限（含已在队列里的曲目）
+        if strict_window and any(window_counts[k] + artist_counts[k] >= artist_max for k in ks):
+            return False                               # 滚动窗口 + 本批合计不超过配方上限
+        return True
 
     def commit(tid: str, rec: Recommendation, is_exp: bool = False) -> None:
         chosen.add(tid)
@@ -824,24 +879,38 @@ def _rerank_with_mix(
                 if is_new.get(tid) and rem_new > 0:
                     rem_new -= 1
 
-    # 阶段 4：某池候选不足时由另一池自然补齐，绝不空位（仍严格遵守 max_per_artist）
-    while len(main_recs) + len(explore_recs) < n:
-        tid = None
-        if rem_new > 0:
-            tid = pick_mmr(disc_new) or pick_mmr(lib_new)
-        if tid is None:
-            pools = (disc_all, lib_all) if eff_disc >= 0.5 else (lib_all, disc_all)
-            for p in pools:
-                tid = pick_mmr(p)
-                if tid is not None:
-                    break
-        if tid is None:
-            break
-        commit(tid, Recommendation(tid, scores[tid], 0, "similar", strategy_id))
-        if is_new.get(tid) and rem_new > 0:
-            rem_new -= 1
+    def fill_from_pools() -> None:
+        """按新旧歌占比从两池补位（陌生歌手剩余配额优先），直到填满本批或候选耗尽。"""
+        nonlocal rem_new
+        while len(main_recs) + len(explore_recs) < n:
+            tid = None
+            if rem_new > 0:
+                tid = pick_mmr(disc_new) or pick_mmr(lib_new)
+            if tid is None:
+                pools = (disc_all, lib_all) if eff_disc >= 0.5 else (lib_all, disc_all)
+                for p in pools:
+                    tid = pick_mmr(p)
+                    if tid is not None:
+                        break
+            if tid is None:
+                break
+            commit(tid, Recommendation(tid, scores[tid], 0, "similar", strategy_id))
+            if is_new.get(tid) and rem_new > 0:
+                rem_new -= 1
 
-    result = _interleave_recs(main_recs, explore_recs, catalog, max_consec, prefer_discover_first=(eff_disc >= 0.5))
+    # 阶段 4：某池候选不足时由另一池自然补齐，绝不空位（仍严格遵守 max_per_artist 与滚动窗口）
+    fill_from_pools()
+
+    # 阶段 5：滚动窗口约束下候选不足以填满本批（小曲库 / 单歌手占比极高）→ 放宽窗口计数补齐，
+    # 仍严守单批上限，保证队列不留空位（队首冷却仍在编排阶段尽量生效）
+    if strict_window and len(main_recs) + len(explore_recs) < n:
+        strict_window = False
+        fill_from_pools()
+
+    result = _interleave_recs(
+        main_recs, explore_recs, catalog, max_consec, prefer_discover_first=(eff_disc >= 0.5),
+        head_banned=head_banned or None,
+    )
     for i, rec in enumerate(result, start=1):
         rec.rank = i
     return result
@@ -855,8 +924,10 @@ def rerank(catalog: Catalog, scores: Dict[str, float], n: int, cfg: Config, ctx:
            mix: Optional[MixProfile] = None,
            familiar_artists: Optional[Set[str]] = None,
            scope: str = "mixed",
-           existing_ids: Sequence[str] = ()) -> List[Recommendation]:
-    """完整的过滤与重排流程。未传 mix 时保持经典重排路径（离线评测零回退）；传入 mix 时启用精确配方重排。"""
+           existing_ids: Sequence[str] = (),
+           artist_window: Optional[ArtistWindow] = None) -> List[Recommendation]:
+    """完整的过滤与重排流程。未传 mix 时保持经典重排路径（离线评测零回退）；传入 mix 时启用精确配方重排，
+    再传入 artist_window 时同歌手上限 / 队首冷却扩展到「已播 + 已预排」滚动窗口。"""
     ctx = ctx or RecContext.empty()
     rng = rng or random.Random()
     scores = apply_context(catalog, scores, ctx, cfg, now, exclude)
@@ -865,7 +936,7 @@ def rerank(catalog: Catalog, scores: Dict[str, float], n: int, cfg: Config, ctx:
     if mix is not None:
         return _rerank_with_mix(
             catalog, scores, n, cfg, vectors or {}, rng, strategy_id, priority,
-            mix, set(familiar_artists or ()), scope, existing_ids,
+            mix, set(familiar_artists or ()), scope, existing_ids, artist_window,
         )
     # 并列一律按 track_id 定先后：让位到档底的歌分数完全相同，如果靠“谁先出现在字典里”定顺序，
     # 结果就会随进程的哈希种子变化（tests/test_reproducibility.py）

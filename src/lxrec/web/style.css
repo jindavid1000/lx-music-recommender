@@ -129,6 +129,18 @@ body {
 .nextup-singer { color: var(--muted); font-size: 13px; }
 .nextup-reasons { font-size: 12px; color: var(--muted); margin-top: 3px; }
 .nextup-ops { display: flex; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
+/* 最近已播歌手（同歌手滚动窗口） */
+.artist-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; font-size: 12px; }
+.artist-strip-label { font-weight: 600; color: var(--text); margin-right: 2px; }
+.artist-chip {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px 9px; border-radius: 999px; font-size: 12px;
+  background: var(--card-2); color: var(--text); border: 1px solid var(--border);
+}
+.artist-chip b { color: var(--muted); font-weight: 600; }
+.artist-chip.capped { background: var(--bad-soft); color: var(--bad); border-color: transparent; }
+.artist-chip.cooling { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+.artist-strip .rule { flex-basis: 100%; }
 .signal-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .sig-chip {
   display: inline-flex; align-items: center; gap: 4px;
