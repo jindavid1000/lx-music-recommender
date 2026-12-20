@@ -128,6 +128,21 @@ class EventStore:
                                   (item["key"], item.get("track_id"), json.dumps(item, ensure_ascii=False), ts))
             self.conn.commit()
 
+    def load_pushes(self, since: Optional[float] = None) -> List[Dict[str, Any]]:
+        """按时间升序读取推送归因记录（key / track_id / ts + payload 各字段），供离线回放与重启恢复使用。"""
+        q = "SELECT key, track_id, ts, payload FROM pushes"
+        args: Tuple = ()
+        if since is not None:
+            q += " WHERE ts >= ?"
+            args = (since,)
+        out = []
+        with self._lock:
+            for key, track_id, ts, payload in self.conn.execute(q + " ORDER BY ts", args):
+                row = json.loads(payload)
+                row.update({"key": key, "track_id": track_id, "ts": ts})
+                out.append(row)
+        return out
+
     def find_push(self, key: str, ttl_days: float, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """取最近一次推送的归因信息；超过留存期视为过期（不归因，按普通播放处理）。
 
