@@ -296,7 +296,7 @@ class TestAutoDJ(unittest.TestCase):
                 app2.store.close()
 
     def test_prequeue_timing_anti_jitter_and_strict_idempotency(self):
-        """正常播满 >=15s 且到达尾声（剩余 <=25s 或进度 >=75%）时静默预排一次；同曲严格幂等不重复推。"""
+        """开播即预排：新歌稳定播放 >=3s 立刻静默预排队首一次；同曲严格幂等，尾声兜底不重复推。"""
         with tempfile.TemporaryDirectory() as td:
             _cfg, app = _make_app(Path(td))
             app.autodj.poll_seconds = 60.0                      # 测控时手动步进 evaluate_once
@@ -309,27 +309,26 @@ class TestAutoDJ(unittest.TestCase):
                     app.autodj.configure(enabled=True, scope="discover", prequeue_seconds=25.0, min_played_seconds=15.0)
                     app.autodj.stop()                           # 停止后台轮询，完全由测试时钟步进
                     app.autodj._last_play_id = None
-                    # t=1000: 刚开播 progress=10s -> 待命
+                    # t=1000: 刚开播 progress=10s -> 待命，尚未满稳定阈值
                     st = app.autodj.evaluate_once(now=1000.0)
                     self.assertEqual(st["phase"], "standby")
                     self.assertEqual(len(calls), 0)
 
-                    # 防抖：t=1005 才播了 5s，即使用户把进度拖到 180s（剩余 20s），未满 15s 不应误触发
+                    # 防抖：t=1001.5 才播了 1.5s（即使进度已到 180s）不预排，避免加载/拖动抖动误触发
                     col.latest["progress"] = 180.0
-                    app.autodj._play_start_progress = 180.0
-                    st = app.autodj.evaluate_once(now=1005.0)
+                    st = app.autodj.evaluate_once(now=1001.5)
                     self.assertEqual(len(calls), 0)
 
-                    # 正常播放至 t=1178（已播 178s >= 15s，剩余 22s <= 25s）：精准触发 1 次 play_later=True！
-                    col.latest["progress"] = 178.0
-                    st = app.autodj.evaluate_once(now=1178.0)
+                    # t=1003.5 稳定播放 3.5s >= 3s：立刻开播预排 1 次 play_later=True（不再等尾声）！
+                    col.latest["progress"] = 181.0
+                    st = app.autodj.evaluate_once(now=1003.5)
                     self.assertEqual(len(calls), 1)
                     self.assertTrue(calls[0][1]["play_later"])
                     self.assertEqual(st["phase"], "prequeued")
                     self.assertTrue(st["next_up"]["prequeued"])
                     self.assertEqual(st["queued_count"], 1)
 
-                    # 严格幂等：之后多次 tick（182s, 188s, 195s）绝不再推第 2 次
+                    # 严格幂等：之后多次 tick（含尾声 180s/195s）绝不再推第 2 次
                     for prog, ts in ((182.0, 1182.0), (188.0, 1188.0), (195.0, 1195.0)):
                         col.latest["progress"] = prog
                         app.autodj.evaluate_once(now=ts)
@@ -339,7 +338,8 @@ class TestAutoDJ(unittest.TestCase):
                 app.store.close()
 
     def test_user_manual_switch_keeps_autodj_on_and_adapts_context(self):
-        """用户在洛雪手动切到另一首歌：Auto-DJ 保持开启不退出、清旧预排、跟随新歌在尾声自然续播。"""
+        """用户在洛雪点选另一首歌（playList 会清空 tempPlayList）：Auto-DJ 保持开启不退出，旧预排曲不作 ghost，
+        新歌稳定开播并过同曲冷却后自动补排队首一次；播完/next 时洛雪自然接到它，之后按新歌重新开播预排。"""
         with tempfile.TemporaryDirectory() as td:
             _cfg, app = _make_app(Path(td))
             app.autodj.poll_seconds = 60.0
@@ -353,24 +353,54 @@ class TestAutoDJ(unittest.TestCase):
                     app.autodj.stop()
                     app.autodj._last_play_id = None
                     app.autodj.evaluate_once(now=1000.0)
-                    col.latest["progress"] = 180.0
-                    app.autodj.evaluate_once(now=1170.0)
+                    col.latest["progress"] = 13.0
+                    app.autodj.evaluate_once(now=1003.0)          # 开播 3s 即预排
                     self.assertEqual(len(calls), 1)
                     self.assertEqual(app.autodj.phase, "prequeued")
+                    preq_tid = calls[0][0][0]["track_id"]
 
-                    # 用户在洛雪手动点了《晴天 - 周杰伦》
+                    # 用户在洛雪点选《晴天 - 周杰伦》：洛雪 playList 清空稍后列表，旧预排不作 ghost、也不立刻重推
                     col.latest.update({"name": "晴天", "singer": "周杰伦", "duration": 269.0, "progress": 2.0})
-                    st = app.autodj.evaluate_once(now=1175.0)
+                    st = app.autodj.evaluate_once(now=1005.0)
                     self.assertTrue(st["enabled"])              # 绝不退出！
-                    self.assertEqual(st["phase"], "standby")    # 清旧预排，重新待命
+                    self.assertEqual(len(calls), 1)             # 新歌未稳定满 3s 不补排
                     self.assertIsNone(st["prequeued_track_id"])
                     self.assertIn("晴天", st["last_action"])
+                    self.assertIn("清空", st["last_action"])
+                    self.assertEqual(app.autodj._stale_prequeued_tracks, [])
 
-                    # 等《晴天》播到尾声，自动再预排 1 首新的匹配推荐
-                    col.latest["progress"] = 248.0
-                    st2 = app.autodj.evaluate_once(now=1420.0)
+                    # 稳定开播满 3s：按当前上下文队首自动补排一次（旧预排已随清空失效，新队首不重复）
+                    col.latest["progress"] = 8.0
+                    st_requeue = app.autodj.evaluate_once(now=1012.0)
                     self.assertEqual(len(calls), 2)
-                    self.assertEqual(st2["phase"], "prequeued")
+                    self.assertTrue(calls[1][1]["play_later"])
+                    preq_tid2 = calls[1][0][0]["track_id"]
+                    self.assertEqual(preq_tid2, st_requeue["next_up"]["track_id"])
+                    self.assertEqual(st_requeue["phase"], "prequeued")
+
+                    # 严格幂等：同一播放实例后续 tick 绝不再推第 3 次
+                    col.latest["progress"] = 16.0
+                    app.autodj.evaluate_once(now=1019.0)
+                    self.assertEqual(len(calls), 2)
+
+                    # 《晴天》播到尾声/播完，洛雪自然接到补排的队首：无缝接播并顺延队首
+                    col.latest["progress"] = 268.0
+                    app.autodj.evaluate_once(now=1275.0)
+                    preq_tr = app.catalog.get(preq_tid2)
+                    col.latest.update({"name": preq_tr.title, "singer": preq_tr.artist_name,
+                                       "duration": float(preq_tr.duration), "progress": 1.0})
+                    st2 = app.autodj.evaluate_once(now=1277.0)
+                    self.assertEqual(len(calls), 2)
+                    self.assertIn("已无缝接播", st2["last_action"])
+                    self.assertNotEqual(st2["next_up"]["track_id"], preq_tid2)
+
+                    # 推荐曲稳定播放 3s 后立刻预排下一首，真正做到“永远有一首在待播”
+                    col.latest["progress"] = 5.0
+                    st3 = app.autodj.evaluate_once(now=1280.5)
+                    self.assertEqual(len(calls), 3)
+                    self.assertTrue(calls[2][1]["play_later"])
+                    self.assertNotEqual(calls[2][0][0]["track_id"], preq_tid2)
+                    self.assertEqual(st3["phase"], "prequeued")
             finally:
                 app.autodj.stop()
                 app.store.close()

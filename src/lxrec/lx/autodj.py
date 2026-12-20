@@ -3,7 +3,7 @@
 单一真相源设计：
 - 看板底部「推荐连播队列」与 Auto-DJ 待播队列共享同一份 `RecQueue`（`self.queue`）；
 - 视图参数（`mode` / `scope` / `seed_ids` / `limit`）持久化在本地 SQLite `state["autodj"]`；
-- Auto-DJ 严格从 `self.queue` 队首取歌预告与尾声静默预排，绝不另起炉灶单独算歌；
+- Auto-DJ 严格从 `self.queue` 队首取歌预告与开播即静默预排（尾声窗口仅作兜底），绝不另起炉灶单独算歌；
 - 支持「设为下一首」（直接置顶到队首）、「跳过 / 换一首」、「不喜欢」（移出队列并无缝顺延）与尾部平滑补齐；
 - 网页关闭时后台仍按持久化配置维护同一队列并自动预排，重开网页看到第 1 首即正在预告/已预排的那首。
 
@@ -111,6 +111,13 @@ class AutoDJController:
         default_prequeue = float(acfg.get("prequeue_seconds", 35.0))
         self.prequeue_seconds: float = default_prequeue
         self._default_prequeue_seconds: float = default_prequeue
+        # 开播即预排：新歌稳定播放达到该秒数后立刻把队首推荐曲预排进洛雪稍后列表（不再等尾声窗口）
+        self.prequeue_on_start_seconds: float = max(0.0, float(acfg.get("prequeue_on_start_seconds", 3.0)))
+        self.prequeue_requeue_cooldown_seconds: float = max(1.0, float(acfg.get("prequeue_requeue_cooldown_seconds", 15.0)))
+        self._last_prequeue_push_ts: float = 0.0      # 最近一次预排推送尝试的墙钟时间
+        self._last_prequeue_push_now: float = 0.0     # 最近一次预排推送尝试的逻辑时间（测试时钟步进也可驱动冷却）
+        self._last_prequeue_play_id: Optional[str] = None
+        self._last_prequeue_push_tid: str = ""        # 最近一次预排推送的曲目 id（同曲补排冷却防风暴）
         self.prequeue_ratio: float = float(acfg.get("prequeue_ratio", 0.75))
         self.min_played_seconds: float = float(acfg.get("min_played_seconds", 15.0))
         self.poll_seconds: float = max(0.5, float(acfg.get("poll_seconds", 2.0)))
@@ -148,6 +155,10 @@ class AutoDJController:
         self._track_progress: Optional[Dict[str, Any]] = None
         self._prequeued_for_play_id: Optional[str] = None
         self._active_prequeued_track: Optional[Dict[str, Any]] = None
+        # 被用户明确顶替/立即播放跳过、但仍可能滞留在洛雪 tempPlayList 里的旧预排曲（洛雪无公开移除 API）：
+        # 记录为 ghost；期间不再往后追加预排，等它被洛雪消费时自动跳过并接管新队首。
+        self._stale_prequeued_tracks: List[Dict[str, Any]] = []
+        self._supersede_target: Optional[Dict[str, Any]] = None
         self._playing_autodj_track: Optional[Dict[str, Any]] = None
         self._pending_takeover: Optional[Dict[str, Any]] = None
         self._last_takeover_ts: float = 0.0
@@ -395,22 +406,36 @@ class AutoDJController:
         self._sync_next_up_locked()
         return changed
 
+    def _ghost_head_tid_locked(self) -> str:
+        """仍可能滞留洛雪稍后列表的 ghost 若恰好仍是当前队首（如报错抢救期间旧预排一直待播），
+        补齐队列时须保留其队首位置，避免被 recent_history 误剔除导致后续重复推送。"""
+        if not self._stale_prequeued_tracks:
+            return ""
+        head = self.queue.head()
+        if head is None:
+            return ""
+        tid = str(head.get("track_id") or "")
+        if tid and any(str(g.get("track_id") or "") == tid for g in self._stale_prequeued_tracks):
+            return tid
+        return ""
+
     def _refill_queue_locked(self, now: float, *, current_tid: Optional[str] = None) -> bool:
         """保留现有队列前部顺序（不重排），剔除失效项后在尾部补齐空缺。"""
         if current_tid is None:
             current_tid = self._current_track_id()
-        # 保留已预排项（若其未被排除），不让 _recent_history 把它误剔除
+        # 保留已预排项 / 仍为队首的 ghost（若其未被排除），不让 _recent_history 把它误剔除
         preq_tid = str(self._active_prequeued_track.get("track_id") or "") if self._active_prequeued_track else ""
-        excl = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid) if t != preq_tid]
+        protected_tid = preq_tid or self._ghost_head_tid_locked()
+        excl = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid) if t != protected_tid]
         changed = self.queue.refill(excl)
         if self.queue.head() is None and self._recent_history:
             excl_relax = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid, include_recent=False)
-                          if t != preq_tid]
+                          if t != protected_tid]
             changed = self.queue.refill(excl_relax) or changed
         if self.queue.head() is None and self._rerolled_ids:
             self._rerolled_ids.clear()
             excl_relax2 = [t for t in self._queue_exclusions_locked(
-                now, current_tid=current_tid, include_recent=False, include_rerolled=False) if t != preq_tid]
+                now, current_tid=current_tid, include_recent=False, include_rerolled=False) if t != protected_tid]
             changed = self.queue.refill(excl_relax2) or changed
         self._queue_taste_version = self.app.taste_version
         self._queue_catalog_version = self.app.catalog_version
@@ -434,7 +459,8 @@ class AutoDJController:
             )
 
         preq_tid = str(self._active_prequeued_track.get("track_id") or "") if self._active_prequeued_track else ""
-        excl = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid) if t != preq_tid]
+        protected_tid = preq_tid or self._ghost_head_tid_locked()
+        excl = [t for t in self._queue_exclusions_locked(now, current_tid=current_tid) if t != protected_tid]
         # 若队列中出现了刚失效/当前播放的歌或短于 limit，仅做无抖动尾部补齐
         pref = self.app.processor.pref
         hard_in_queue = [tid for tid in self.queue.track_ids() if pref.is_excluded(tid, now)]
@@ -583,6 +609,7 @@ class AutoDJController:
                 scope_changed = self.queue.set_view(scope=target_scope)
             self._rerolled_ids.clear()
             self.queue.unpin()
+            old_preq = dict(self._active_prequeued_track) if self._active_prequeued_track else None
             self._rebuild_queue_locked(
                 now,
                 preserve_prequeued=True,
@@ -592,6 +619,15 @@ class AutoDJController:
             )
             if scope_changed and persist:
                 self._save_state()
+            head = self.queue.head()
+            new_head_tid = str(head["track_id"]) if head else None
+            supersede_old: Optional[Dict[str, Any]] = None
+            if old_preq and new_head_tid and str(old_preq.get("track_id")) != new_head_tid:
+                # 队首确实变了（旧预排曲已失效/被范围剔除）→ 旧曲仍滞留洛雪待播队列，锁外以新队首立即顶替
+                supersede_old = old_preq
+                self._prequeued_for_play_id = None
+                if self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == str(old_preq.get("track_id")):
+                    self._active_prequeued_track = None
             preq_id = str(self._active_prequeued_track["track_id"]) if self._active_prequeued_track else None
             preq_at = self._active_prequeued_track.get("prequeued_at") if self._active_prequeued_track else None
             snap = self.queue.snapshot(prequeued_id=preq_id, prequeued_at=preq_at, enabled=self.enabled)
@@ -599,6 +635,12 @@ class AutoDJController:
             self.last_action = f"已更新推荐配方（{mix_label}），连播队列已同步刷新"
             self.last_action_ts = now
         self.app.notify_stream()
+        if supersede_old is not None:
+            self._supersede_stale_prequeue(supersede_old, new_head_tid, reason="切换推荐配方", now=now)
+            with self._lock:
+                preq_id = str(self._active_prequeued_track["track_id"]) if self._active_prequeued_track else None
+                preq_at = self._active_prequeued_track.get("prequeued_at") if self._active_prequeued_track else None
+                snap = self.queue.snapshot(prequeued_id=preq_id, prequeued_at=preq_at, enabled=self.enabled)
         return snap["items"]
 
     def on_catalog_updated(self) -> None:
@@ -630,12 +672,21 @@ class AutoDJController:
                     now,
                 )
             self._pending_takeover = None
+            old_preq = self._active_prequeued_track
+            if old_preq is not None:
+                # 看板「立即播放」走 playLater=false（置顶后立刻消费新推的一条），旧预排曲仍留在洛雪稍后列表里
+                # → 记作 ghost 并在其下次浮出时自动跳过，避免它与新队首重复。
+                self._remember_stale_prequeued_locked(old_preq)
+                self._supersede_target = {
+                    "track_id": tid,
+                    "title": tr.title if tr is not None else "",
+                    "singer": tr.artist_name if tr is not None else "",
+                }
+                self._active_prequeued_track = None
+                self._prequeued_for_play_id = None
             if self.queue.has(tid):
                 self.queue.consume(tid)
                 self._push_history(tid)
-                if self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == tid:
-                    self._active_prequeued_track = None
-                    self._prequeued_for_play_id = None
                 self._refill_queue_locked(now, current_tid=tid)
                 changed = True
         if changed:
@@ -680,6 +731,9 @@ class AutoDJController:
         """获取（或按新条件更新）统一推荐队列。看板 `/api/recommendations` 与 Auto-DJ 共享此唯一队列。"""
         now = time.time()
         changed = False
+        supersede_old: Optional[Dict[str, Any]] = None
+        supersede_new: Optional[str] = None
+        supersede_reason = ""
         with self._lock:
             # 校验参数
             if mode is not None and mode not in VALID_MODES:
@@ -701,9 +755,13 @@ class AutoDJController:
                     raise ValueError("种子相似模式需要先选择至少 1 首种子歌")
 
             prev_scope = self.queue.scope
+            prev_view = self.queue.view()
             view_changed = self.queue.set_view(mode=mode, scope=scope, seed_ids=cleaned_seeds, limit=limit)
+            new_view = self.queue.view()
+            substantive_view_change = any(prev_view[k] != new_view[k] for k in ("mode", "scope", "seed_ids"))
             if scope is not None and self.queue.scope != prev_scope and hasattr(self.app, "sync_mix_from_scope"):
                 self.app.sync_mix_from_scope(self.queue.scope, persist=persist)
+            old_preq = dict(self._active_prequeued_track) if self._active_prequeued_track else None
             if view_changed:
                 self._rerolled_ids.clear()
                 self._active_prequeued_track = None
@@ -717,6 +775,16 @@ class AutoDJController:
                     rotate_explore=True,
                     clear_impressions=True,
                 )
+                head = self.queue.head()
+                new_head_tid = str(head["track_id"]) if head else None
+                if old_preq and substantive_view_change and new_head_tid and str(old_preq.get("track_id")) != new_head_tid:
+                    supersede_old = old_preq
+                    supersede_new = new_head_tid
+                    supersede_reason = "切换推荐范围/种子"
+                elif old_preq and new_head_tid and str(old_preq.get("track_id")) == new_head_tid:
+                    # 新队首恰好仍是已预排的那首：保留预排标记，避免重复入队
+                    self._active_prequeued_track = old_preq
+                    self._sync_next_up_locked()
                 changed = True
             elif refresh:
                 # 手动刷新：清除手工置顶并换一批，但若队首已静默塞进洛雪待播队列则保持诚实锁定在 #1
@@ -728,6 +796,15 @@ class AutoDJController:
                     rotate_explore=True,
                     clear_impressions=True,
                 )
+                head = self.queue.head()
+                new_head_tid = str(head["track_id"]) if head else None
+                if old_preq and new_head_tid and str(old_preq.get("track_id")) != new_head_tid:
+                    supersede_old = old_preq
+                    supersede_new = new_head_tid
+                    supersede_reason = "刷新队列"
+                    self._prequeued_for_play_id = None
+                    if self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == str(old_preq.get("track_id")):
+                        self._active_prequeued_track = None
                 changed = True
             else:
                 changed = self._ensure_queue_locked(now)
@@ -750,6 +827,22 @@ class AutoDJController:
                 "prequeued_track_id": snap["prequeued_track_id"],
                 "pinned_track_id": snap["pinned_track_id"],
             }
+
+        if supersede_old is not None:
+            self._supersede_stale_prequeue(supersede_old, supersede_new, reason=supersede_reason, now=now)
+            with self._lock:
+                preq_id = str(self._active_prequeued_track["track_id"]) if self._active_prequeued_track else None
+                preq_at = self._active_prequeued_track.get("prequeued_at") if self._active_prequeued_track else None
+                snap = self.queue.snapshot(prequeued_id=preq_id, prequeued_at=preq_at, enabled=self.enabled)
+                rows = snap["items"]
+                note = snap["note"]
+                unrecorded = self.queue.take_unimpressioned(rows) if record_impressions else []
+                meta.update({
+                    "queue_version": snap["revision"],
+                    "next_up_track_id": snap["next_up_track_id"],
+                    "prequeued_track_id": snap["prequeued_track_id"],
+                    "pinned_track_id": snap["pinned_track_id"],
+                })
 
         # 锁外记录曝光，绝不形成锁竞争（且 EV_IMPRESSION 不触发 taste_version 变更，不会导致队列抖动）
         if record_impressions and unrecorded and self.app.cfg.get("rec.record_impressions", True):
@@ -787,6 +880,9 @@ class AutoDJController:
     ) -> Dict[str, Any]:
         need_collector = False
         now = time.time()
+        supersede_old: Optional[Dict[str, Any]] = None
+        supersede_new: Optional[str] = None
+        supersede_reason = ""
         with self._lock:
             if mode is not None and mode not in VALID_MODES:
                 raise ValueError(f"mode 只能是 {VALID_MODES}")
@@ -807,9 +903,14 @@ class AutoDJController:
                 self.min_played_seconds = max(3.0, min(60.0, float(min_played_seconds)))
 
             prev_scope = self.queue.scope
+            prev_view = self.queue.view()
             view_changed = self.queue.set_view(mode=mode, scope=scope, seed_ids=valid_seeds, limit=limit)
+            new_view = self.queue.view()
+            # 只有范围/模式/种子这类“实质换队列”的操作才需要以新队首顶替旧预排曲；仅改 limit 不算改主意
+            substantive_view_change = any(prev_view[k] != new_view[k] for k in ("mode", "scope", "seed_ids"))
             if scope is not None and self.queue.scope != prev_scope and hasattr(self.app, "sync_mix_from_scope"):
                 self.app.sync_mix_from_scope(self.queue.scope, persist=persist)
+            old_preq = dict(self._active_prequeued_track) if self._active_prequeued_track else None
             if view_changed:
                 self._rerolled_ids.clear()
                 self._prequeued_for_play_id = None
@@ -829,7 +930,7 @@ class AutoDJController:
                     self._prequeued_flash_failed = None
                     self.phase = "waiting_playback"
                     self.phase_label = "等待播放中"
-                    self.last_action = "已开启无感自动续播（将按「推荐连播队列」顺序在尾声静默预排）"
+                    self.last_action = "已开启无感自动续播（新歌开播即静默预排下一首，按「推荐连播队列」顺序续播）"
                     self.last_action_ts = now
                     need_collector = True
                 elif not self.enabled:
@@ -850,6 +951,16 @@ class AutoDJController:
                     rotate_explore=True,
                     clear_impressions=True,
                 )
+                head = self.queue.head()
+                new_head_tid = str(head["track_id"]) if head else None
+                if old_preq and substantive_view_change and new_head_tid and str(old_preq.get("track_id")) != new_head_tid:
+                    supersede_old = old_preq
+                    supersede_new = new_head_tid
+                    supersede_reason = "切换推荐范围/种子"
+                elif old_preq and new_head_tid and str(old_preq.get("track_id")) == new_head_tid:
+                    # 新队首恰好仍是已预排的那首：保留预排标记，避免重复入队
+                    self._active_prequeued_track = old_preq
+                    self._sync_next_up_locked()
             elif refresh:
                 self.queue.unpin()
                 self._rebuild_queue_locked(
@@ -859,12 +970,23 @@ class AutoDJController:
                     rotate_explore=True,
                     clear_impressions=True,
                 )
+                head = self.queue.head()
+                new_head_tid = str(head["track_id"]) if head else None
+                if old_preq and new_head_tid and str(old_preq.get("track_id")) != new_head_tid:
+                    supersede_old = old_preq
+                    supersede_new = new_head_tid
+                    supersede_reason = "刷新队列"
+                    self._prequeued_for_play_id = None
+                    if self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == str(old_preq.get("track_id")):
+                        self._active_prequeued_track = None
             else:
                 self._ensure_queue_locked(now)
 
             if persist:
                 self._save_state()
 
+        if supersede_old is not None:
+            self._supersede_stale_prequeue(supersede_old, supersede_new, reason=supersede_reason, now=now)
         if need_collector and not self.app.demo and self.app.collector is None:
             try:
                 self.app.set_collecting(True)
@@ -939,6 +1061,7 @@ class AutoDJController:
                 "prequeue_seconds": self.prequeue_seconds,
                 "prequeue_ratio": self.prequeue_ratio,
                 "min_played_seconds": self.min_played_seconds,
+                "prequeue_on_start_seconds": self.prequeue_on_start_seconds,
                 "seed_ids": list(self.queue.seed_ids),
                 "seed_labels": seed_labels,
                 "phase": self.phase,
@@ -971,7 +1094,10 @@ class AutoDJController:
             return self.configure(mode="personalized", seed_ids=[])
 
         if name == "refresh":
+            supersede_old: Optional[Dict[str, Any]] = None
+            supersede_new: Optional[str] = None
             with self._lock:
+                old_preq = dict(self._active_prequeued_track) if self._active_prequeued_track else None
                 self.queue.unpin()
                 self._rebuild_queue_locked(
                     now,
@@ -980,8 +1106,18 @@ class AutoDJController:
                     rotate_explore=True,
                     clear_impressions=True,
                 )
+                head = self.queue.head()
+                new_head_tid = str(head["track_id"]) if head else None
+                if old_preq and new_head_tid and str(old_preq.get("track_id")) != new_head_tid:
+                    supersede_old = old_preq
+                    supersede_new = new_head_tid
+                    self._prequeued_for_play_id = None
+                    if self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == str(old_preq.get("track_id")):
+                        self._active_prequeued_track = None
                 self.last_action = "已刷新推荐连播队列"
                 self.last_action_ts = now
+            if supersede_old is not None:
+                self._supersede_stale_prequeue(supersede_old, supersede_new, reason="刷新队列", now=now)
             self.app.notify_stream()
             return self.status()
 
@@ -998,7 +1134,8 @@ class AutoDJController:
                 if not self.queue.is_initialized():
                     self._ensure_queue_locked(now)
                 prev_preq = self._active_prequeued_track
-                was_other_preq = bool(prev_preq and str(prev_preq.get("track_id")) != tid)
+                old_preq = dict(prev_preq) if prev_preq and str(prev_preq.get("track_id")) != tid else None
+                was_other_preq = old_preq is not None
                 if was_other_preq:
                     self._prequeued_for_play_id = None
                     self._active_prequeued_track = None
@@ -1007,16 +1144,20 @@ class AutoDJController:
                 self._failed_ids.pop(tid, None)
                 row = self.queue.pin(tid, fallback_row=fallback_row)
                 self._sync_next_up_locked()
-                if row is not None:
-                    note = f"已设为下一首：《{row['title']} - {row['singer']}》"
-                    if was_other_preq:
-                        note += "（上一首已送入洛雪稍后队列，可点“立即播放”直接切到新队首）"
+                note = f"已设为下一首：《{row['title']} - {row['singer']}》" if row is not None else ""
+            if was_other_preq and row is not None:
+                # 旧预排曲已滞留洛雪待播队列且无法移除 → 用户明确想“下一首就是它”，立即顶替生效
+                self._supersede_stale_prequeue(old_preq, tid, reason="设为下一首", now=now)
+            with self._lock:
+                if row is not None and not self.last_action.startswith("设为下一首："):
                     self.last_action = note
                     self.last_action_ts = now
             self.app.notify_stream()
             return self.status()
 
         if name in ("reroll", "skip"):
+            old_preq: Optional[Dict[str, Any]] = None
+            new_head_tid: Optional[str] = None
             with self._lock:
                 if not self.queue.is_initialized():
                     self._ensure_queue_locked(now)
@@ -1027,6 +1168,8 @@ class AutoDJController:
                     is_head and self._active_prequeued_track
                     and str(self._active_prequeued_track.get("track_id")) == target_tid
                 )
+                if was_prequeued:
+                    old_preq = dict(self._active_prequeued_track)
                 skipped_row = self.queue.take(target_tid) if target_tid else None
                 if target_tid:
                     self._rerolled_ids.add(target_tid)
@@ -1036,11 +1179,10 @@ class AutoDJController:
                     self._active_prequeued_track = None
                 self._refill_queue_locked(now)
                 fresh = self.next_up
+                new_head_tid = str(fresh["track_id"]) if fresh else None
                 if fresh:
                     if is_head:
                         note = f"已跳过，下一首顺延为：《{fresh['title']} - {fresh['singer']}》"
-                        if was_prequeued:
-                            note += "（上一首已送入稍后队列，可点“立即播放”直接切到新预告）"
                     else:
                         title = skipped_row["title"] if skipped_row else target_tid
                         note = f"已从队列移除《{title}》并顺延补齐"
@@ -1048,10 +1190,15 @@ class AutoDJController:
                 else:
                     self.last_action = "当前范围下暂无更多候选可换"
                 self.last_action_ts = now
+            if old_preq is not None:
+                # 用户对已预排进洛雪的队首点「换一首」：旧曲无法从待播队列移除 → 立即顶替为新队首
+                self._supersede_stale_prequeue(old_preq, new_head_tid, reason="换一首", now=now)
             self.app.notify_stream()
             return self.status()
 
         if name == "dislike":
+            old_preq = None
+            new_head_tid = None
             with self._lock:
                 if not self.queue.is_initialized():
                     self._ensure_queue_locked(now)
@@ -1065,10 +1212,15 @@ class AutoDJController:
                     with self.app.lock:
                         tr = self.app.catalog.get(tid)
                         title = tr.title if tr else tid
+                disliked_was_prequeued = bool(
+                    self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == tid
+                )
+                if disliked_was_prequeued:
+                    old_preq = dict(self._active_prequeued_track)
                 self._dismissed_ids.add(tid)
                 self._rerolled_ids.add(tid)
                 self.queue.consume(tid)
-                if self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == tid:
+                if disliked_was_prequeued:
                     self._active_prequeued_track = None
                     self._prequeued_for_play_id = None
             # 锁外写入 EV_DISLIKE（会触发 on_events 自动平滑顺延并尾部补齐）
@@ -1076,11 +1228,15 @@ class AutoDJController:
             with self._lock:
                 self._refill_queue_locked(now)
                 nxt = self.next_up
+                new_head_tid = str(nxt["track_id"]) if nxt else None
                 self.last_action = (
                     f"已标记《{title}》不想听（硬排除），已顺延下一首《{nxt['title']} - {nxt['singer']}》"
                     if nxt else f"已标记《{title}》不想听（硬排除）"
                 )
                 self.last_action_ts = now
+            if old_preq is not None:
+                # 被标记不喜欢的正是已预排进洛雪的那首：它已滞留待播队列且无法移除 → 立即顶替为新队首
+                self._supersede_stale_prequeue(old_preq, new_head_tid, reason="不喜欢", now=now)
             self.app.notify_stream()
             return self.status()
 
@@ -1101,11 +1257,17 @@ class AutoDJController:
                     cand = self.queue.head()
                 if cand is None:
                     raise ValueError("当前范围下没有可播放的候选歌曲")
+                old_preq = dict(self._active_prequeued_track) if self._active_prequeued_track else None
                 push_item, attempt_meta = self._prepare_push(cand, play_later=False, strategy_prefix="autodj_now")
             res_list = self.app.push([push_item], play_later=False)
             opened = bool(res_list and res_list[0].get("opened"))
             with self._lock:
                 if opened:
+                    if old_preq is not None:
+                        # playLater=false 会置顶并立刻消费新推的一条，旧预排曲仍留在洛雪稍后列表里 → 记作 ghost 待跳过
+                        self._remember_stale_prequeued_locked(old_preq)
+                    if self._stale_prequeued_tracks:
+                        self._supersede_target = dict(cand)
                     self._record_attempt(cand["track_id"], attempt_meta)
                     self._playing_autodj_track = cand
                     self._active_prequeued_track = None
@@ -1129,6 +1291,104 @@ class AutoDJController:
             return self.status()
 
         raise ValueError(f"不支持的 Auto-DJ 操作：{name}")
+
+    def _remember_stale_prequeued_locked(self, track: Dict[str, Any]) -> None:
+        """登记一首仍可能滞留在洛雪 tempPlayList 里的旧预排曲（洛雪无公开移除 API）。"""
+        tid = str(track.get("track_id") or "")
+        if not tid:
+            return
+        self._stale_prequeued_tracks = [
+            dict(g) for g in self._stale_prequeued_tracks if str(g.get("track_id") or "") != tid
+        ]
+        self._stale_prequeued_tracks.append(dict(track))
+        if len(self._stale_prequeued_tracks) > 3:
+            self._stale_prequeued_tracks = self._stale_prequeued_tracks[-3:]
+
+    def _supersede_stale_prequeue(
+        self,
+        old_preq: Optional[Dict[str, Any]],
+        new_head_tid: Optional[str],
+        *,
+        reason: str,
+        now: float,
+    ) -> bool:
+        """「以新队首立即顶替」：用户明确改主意（换一首/设为下一首/不喜欢/切范围/配方/种子/刷新）而旧预排曲 X
+        仍滞留在洛雪稍后列表时，洛雪 v2.12.7 没有任何公开/协议方式从 tempPlayList 移除指定曲目
+        （removeTempPlayList 仅内部消费队首用，开放 API/SSE 也不暴露稍后列表），所以直接以 playLater=False
+        播放新队首（等价于现有「立即播放」语义），让用户意图立刻生效；同时把 X 记作 ghost，待其下次被洛雪
+        消费时自动跳过并接管新队首。
+
+        安全边界：仅在 Auto-DJ 开启、新队首有效且不等于旧预排曲时执行；暂停/空闲态不推送打扰（旧曲由 ghost 兜底跳过）。
+        返回是否已发出顶替推送。
+        """
+        if not self.enabled or old_preq is None:
+            return False
+        old_tid = str(old_preq.get("track_id") or "")
+        if not old_tid or new_head_tid is None or old_tid == str(new_head_tid):
+            return False
+        cand: Optional[Dict[str, Any]] = None
+        push_item: Optional[Dict[str, Any]] = None
+        attempt_meta: Dict[str, Any] = {}
+        with self._lock:
+            cur_preq = self._active_prequeued_track
+            if cur_preq is not None and str(cur_preq.get("track_id") or "") != old_tid:
+                return False                                 # 已被新的预排替换，无需再顶替旧曲
+            self._remember_stale_prequeued_locked(old_preq)
+            self._prequeued_for_play_id = None
+            if self._active_prequeued_track is not None and str(self._active_prequeued_track.get("track_id")) == old_tid:
+                self._active_prequeued_track = None
+            self._pending_takeover = None
+            snap = self._player_snapshot()
+            if str(snap.get("status") or "") != "playing":
+                self.last_action = (
+                    f"{reason}：旧预排曲《{old_preq.get('title') or old_tid}》仍在洛雪稍后列表，"
+                    "恢复播放后将自动跳过并续播新队首"
+                )
+                self.last_action_ts = now
+                paused = True
+            else:
+                paused = False
+                cand = self.queue.take(str(new_head_tid))
+                if cand is not None:
+                    push_item, attempt_meta = self._prepare_push(cand, play_later=False, strategy_prefix="autodj_supersede")
+        if paused or cand is None or push_item is None:
+            self.app.notify_stream()
+            return False
+        res_list = self.app.push([push_item], play_later=False)
+        opened = bool(res_list and res_list[0].get("opened"))
+        with self._lock:
+            self.last_action_ts = now
+            if opened:
+                self._record_attempt(cand["track_id"], attempt_meta)
+                self._playing_autodj_track = cand
+                self._push_history(cand["track_id"])
+                self._supersede_target = dict(cand)
+                self._recent_manual_play = (
+                    str(cand["track_id"]),
+                    (normalize_key(str(cand.get("title") or "")), normalize_key(str(cand.get("singer") or ""))),
+                    str(cand.get("singer") or ""),
+                    now,
+                )
+                self._pending_takeover = {
+                    "track_id": str(cand["track_id"]),
+                    "title": str(cand.get("title") or ""),
+                    "singer": str(cand.get("singer") or ""),
+                    "pushed_at": now,
+                    "slipped_play_id": self._last_play_id or "",
+                    "can_advance": True,
+                    "is_same_song_rescue": False,
+                    "is_manual_next": False,
+                }
+                self.queue.consume(cand["track_id"])
+                self._refill_queue_locked(now, current_tid=cand["track_id"])
+                self._sync_next_up_locked()
+                self.phase = "recovering"
+                self.phase_label = f"已按你的操作切换：《{cand['title']}》"
+                self.last_action = f"{reason}：旧预排曲已滞留洛雪稍后队列，已直接切换到新队首《{cand['title']} - {cand['singer']}》"
+            else:
+                self.last_action = f"{reason}：旧预排曲已滞留洛雪稍后队列，可点“立即播放”直接切到新队首《{cand['title']}》"
+        self.app.notify_stream()
+        return opened
 
     # ---------- 核心评估循环 ----------
     def _player_snapshot(self) -> Dict[str, Any]:
@@ -1170,7 +1430,7 @@ class AutoDJController:
             self._ensure_queue_locked(now)
 
     def evaluate_once(self, now: Optional[float] = None) -> Dict[str, Any]:
-        """执行一次 Auto-DJ 状态评估；尾声静默预排 1 首，预排落空或 30s 试听截断滑入试听列表时自动后台接管。"""
+        """执行一次 Auto-DJ 状态评估；当前曲稳定开播即静默预排 1 首（尾声窗口兜底），预排落空/清空或滑入试听列表时自动后台接管。"""
         now = time.time() if now is None else float(now)
         push_payload: Optional[Tuple[Dict[str, Any], str, Dict[str, Any]]] = None
         takeover_payload: Optional[Dict[str, Any]] = None
@@ -1291,9 +1551,31 @@ class AutoDJController:
                         ):
                             pulse["active"] = False
                             pulse["recovered_ts"] = now
+                        tp_prev = self._track_progress
+                        prev_prog = (
+                            float(tp_prev.get("last_progress") or 0.0)
+                            if tp_prev is not None and tp_prev.get("play_id") == play_id else None
+                        )
+                        replay_restart = bool(
+                            prev_prog is not None
+                            and progress <= 2.0
+                            and prev_prog >= 30.0
+                            and duration > 60.0
+                            and (prev_prog / duration) < 0.85
+                            and self._active_prequeued_track is not None
+                            and not _matches_track(self._active_prequeued_track, current_tid, key, singer)
+                        )
                         self._update_track_progress_locked(
                             play_id, key, current_tid, name, singer, duration, progress, now,
                         )
+                        if replay_restart:
+                            # 用户重播当前曲（洛雪 playListById 会 clearTempPlayeList）：旧预排曲已被清空，不作 ghost；
+                            # 保持“本播放实例待补排”标记并重置稳定计时，冷却后按队首补排一次。
+                            self._active_prequeued_track = None
+                            self._prequeued_for_play_id = play_id
+                            self._play_seen_at = now
+                            self.last_action = f"检测到重播《{name}》（洛雪稍后列表已清空），稳定开播后将补排推荐队列队首"
+                            self.last_action_ts = now
                         tp = self._track_progress
                         if tp is not None and tp.get("error_ts") is not None:
                             ets = float(tp["error_ts"])
@@ -1343,35 +1625,108 @@ class AutoDJController:
                     else:
                         # 确保统一队列与当前播放/口味/曲库保持同步（无抖动）
                         self._ensure_queue_locked(now, current_tid=current_tid)
+                        # 清理：已预排曲若已不在统一队列（被移除/消费），标记失效；其滞留副本由 ghost 机制兜底跳过
+                        if self._active_prequeued_track is not None and not self.queue.has(
+                            str(self._active_prequeued_track.get("track_id") or "")
+                        ):
+                            self._remember_stale_prequeued_locked(self._active_prequeued_track)
+                            self._active_prequeued_track = None
+                            if self._prequeued_for_play_id == play_id:
+                                self._prequeued_for_play_id = None
+                        head = self.queue.head()
                         if self._pending_takeover is not None and self._pending_takeover.get("slipped_play_id") == play_id:
                             target_title = str(self._pending_takeover.get("title") or "")
                             self.phase = "recovering"
                             self.phase_label = f"等待接管曲目《{target_title}》开播…"
-                        elif self._prequeued_for_play_id == play_id:
-                            # 严格幂等：同一播放实例最多预排一次
-                            title = self.next_up["title"] if self.next_up else (
-                                self._active_prequeued_track["title"] if self._active_prequeued_track else ""
+                        elif self._stale_prequeued_tracks:
+                            # 旧预排曲（被顶替/立即播放跳过）仍滞留在洛雪稍后列表里：此时绝不再往后追加预排，
+                            # 等它被洛雪消费的那一刻由 ghost 机制自动跳过（若仍是队首则正常接播），避免重复与滞留。
+                            self.phase = "standby"
+                            ghost_still_head = bool(
+                                head is not None
+                                and any(
+                                    str(g.get("track_id") or "") == str(head.get("track_id") or "")
+                                    for g in self._stale_prequeued_tracks
+                                )
                             )
+                            self.phase_label = (
+                                "待命中（旧预排曲仍待接播）" if ghost_still_head else "待命中（旧预排曲待自动跳过）"
+                            )
+                        elif self._prequeued_for_play_id == play_id:
+                            # 严格幂等：同一播放实例最多预排一次。但若预排曲已消失/被清空（如洛雪清空稍后列表），
+                            # 带冷却地按新队首补排一次，保证“永远有一首在待播”。
+                            if self._active_prequeued_track is not None:
+                                title = self._active_prequeued_track.get("title") or (head.get("title") if head else "")
+                                self.phase = "prequeued"
+                                self.phase_label = f"已预排《{title}》" if title else "已预排下一首"
+                            elif head is not None and self._prequeue_push_allowed(
+                                play_id, now, str(head.get("track_id") or "")
+                            ):
+                                stable_waited = (
+                                    self.prequeue_on_start_seconds <= 0.0
+                                    or (now - self._play_seen_at) >= self.prequeue_on_start_seconds
+                                )
+                                if not stable_waited:
+                                    self.phase = "standby"
+                                    self.phase_label = (
+                                        f"待命中（稳定播放 {int(self.prequeue_on_start_seconds)}s 后补排下一首）"
+                                    )
+                                else:
+                                    self._sync_next_up_locked()
+                                    push_payload = (self._to_push_item(head, strategy_prefix="autodj_requeue"), play_id, dict(head))
+                                    self.phase = "prequeued"
+                                    self.phase_label = f"正在补排《{head['title']}》…"
+                            else:
+                                self.phase = "standby"
+                                self.phase_label = "待命中（稍后补排下一首）"
+                        elif (
+                            self._active_prequeued_track is not None
+                            and head is not None
+                            and str(head.get("track_id")) == str(self._active_prequeued_track.get("track_id"))
+                        ):
+                            # 已有预排曲仍在洛雪待播队列（例如用户中途手切到别的歌，旧预排未消费）：不重复推送，
+                            # 当前播放实例直接视为已覆盖，播完/点 next 时洛雪自然接到这首。
+                            self._prequeued_for_play_id = play_id
+                            title = self._active_prequeued_track.get("title") or head.get("title") or ""
                             self.phase = "prequeued"
                             self.phase_label = f"已预排《{title}》" if title else "已预排下一首"
                         else:
                             played_sec = self._estimate_played_seconds(cur if cur_matches else None, progress, now)
-                            min_played = min(self.min_played_seconds, max(3.0, duration * 0.30))
                             remaining = max(0.0, duration - progress)
                             ratio = progress / duration if duration > 0 else 0.0
-                            in_window = (remaining <= self.prequeue_seconds) or (ratio >= self.prequeue_ratio)
 
-                            if played_sec >= min_played and in_window:
-                                cand = self.queue.head()
-                                if cand is not None:
+                            # 开播即预排（用户方案）：洛雪 playNext() 永远优先消费 tempPlayList[0]，所以当前曲一稳定开播
+                            # 就把队首推荐曲预排进去，后面无论自然播完还是用户手动点下一首都会自然接到推荐曲。
+                            # 稳定判定：自观测到本播放实例起已持续 playing >= prequeue_on_start_seconds（默认 3s，
+                            # 排除切歌/error/加载抖动），且确实已有播放进度（progress > 0）。
+                            elapsed_stable = max(
+                                float(cur["listened"]) if cur_matches else 0.0,
+                                max(0.0, now - self._play_seen_at),
+                            )
+                            on_start_ready = (
+                                self.prequeue_on_start_seconds > 0.0
+                                and elapsed_stable >= self.prequeue_on_start_seconds
+                                and progress > 0.0
+                            )
+                            # 尾声窗口保留为兜底：开播预排落空（searchPlay 静默未命中）或 tempPlayList 中途被清空时再补排
+                            min_played = min(self.min_played_seconds, max(3.0, duration * 0.30))
+                            in_window = (remaining <= self.prequeue_seconds) or (ratio >= self.prequeue_ratio)
+                            window_ready = played_sec >= min_played and in_window
+
+                            if (on_start_ready or window_ready) and self._prequeue_push_allowed(
+                                play_id, now, str(head.get("track_id") or "") if head is not None else None
+                            ):
+                                if head is not None:
                                     self._sync_next_up_locked()
-                                    push_payload = (self._to_push_item(cand, strategy_prefix="autodj"), play_id, dict(cand))
+                                    push_payload = (self._to_push_item(head, strategy_prefix="autodj"), play_id, dict(head))
                                 else:
                                     self.phase = "standby"
                                     self.phase_label = "待命中（当前范围暂无更多候选）"
                             else:
                                 self.phase = "standby"
-                                if remaining > self.prequeue_seconds:
+                                if self.prequeue_on_start_seconds > 0.0 and not on_start_ready and elapsed_stable < self.prequeue_on_start_seconds:
+                                    self.phase_label = f"待命中（稳定播放 {int(self.prequeue_on_start_seconds)}s 后开播预排）"
+                                elif remaining > self.prequeue_seconds:
                                     wait_s = max(1, int(remaining - self.prequeue_seconds))
                                     self.phase_label = f"待命中（约 {wait_s}s 后自动预排）"
                                 else:
@@ -1396,6 +1751,10 @@ class AutoDJController:
             res_list = self.app.push([push_item], play_later=True)
             opened = bool(res_list and res_list[0].get("opened"))
             with self._lock:
+                self._last_prequeue_push_ts = time.time()
+                self._last_prequeue_push_now = now
+                self._last_prequeue_play_id = play_id
+                self._last_prequeue_push_tid = str(cand.get("track_id") or "")
                 if opened and self.enabled and self._last_play_id == play_id:
                     self._record_attempt(cand["track_id"], {"mode": "search", "entry": None})
                     cand["prequeued"] = True
@@ -1421,6 +1780,19 @@ class AutoDJController:
         if changed:
             self.app.notify_stream()
         return self.status()
+
+    def _prequeue_push_allowed(self, play_id: Optional[str], now: float, track_id: Optional[str] = None) -> bool:
+        """预排推送防风暴：同一播放实例的重复预排/补排/失败重试至少间隔 prequeue_requeue_cooldown_seconds；
+        新播放实例的首个预排通常不受冷却限制（保证换歌后能立刻开播预排），但同一首曲目在冷却期内被反复
+        “清空重排”（如连续重播当前曲、切歌清空稍后列表）仍受同曲冷却约束，避免重复堆积。"""
+        cd = self.prequeue_requeue_cooldown_seconds
+        wall_ok = (time.time() - self._last_prequeue_push_ts) >= cd
+        now_ok = (now - self._last_prequeue_push_now) >= cd
+        if self._last_prequeue_play_id != play_id:
+            if track_id and self._last_prequeue_push_tid == track_id and not (wall_ok or now_ok):
+                return False
+            return True
+        return wall_ok or now_ok
 
     def _update_track_progress_locked(
         self,
@@ -1587,7 +1959,7 @@ class AutoDJController:
 
         洛雪 v2.12.7 源码核实（core/player/action.ts playNext）：UI 按钮 / 快捷键 / 媒体键 / 开放 API /skip-next
         全部调用同一个 playNext()，且**第一优先级就是消费 tempPlayList[0]**，只有在稍后列表为空时才按列表顺序取歌。
-        因此「用户点下一首却滑到了试听列表里的下一首」⇔ 当时 tempPlayList 为空（我们尚未预排：歌曲还远离尾声窗口）。
+        因此「用户点下一首却滑到了试听列表里的下一首」⇔ 当时 tempPlayList 为空（我们尚未预排：开播不足稳定判定秒数或稍后列表刚被清空）。
 
         判定条件：新歌是用户当前播放列表（default 试听列表）里紧邻的**列表顺序下一首**（点具体歌曲/拖进度条/随机播放
         都不会正好落到顺序下一首），上一首在非尾声、无 error 脉冲、未自然播完，切换瞬间紧邻，
@@ -1625,11 +1997,13 @@ class AutoDJController:
 
     def _is_next_in_playing_list_locked(
         self, prev_tid: Optional[str], new_tid: Optional[str], prev_key: Tuple[str, str], new_key: Tuple[str, str],
+        step: int = 1,
     ) -> bool:
-        """新歌是否正好是上一首在洛雪当前播放列表（default 试听列表）里的顺序下一首。
+        """新歌是否正好是上一首在洛雪当前播放列表（default 试听列表）里的顺序相邻曲（step=1 下一首，step=-1 上一首）。
 
         洛雪 v2.12.7 源码核实（dbService/modules/list/statements.ts）：列表顺序来自 my_list_music_info_order；
-        用户点「下一首」且稍后列表为空时 playNext() 按 togglePlayMethod 从当前列表取顺序下一首。
+        用户点「下一首」且稍后列表为空时 playNext() 按 togglePlayMethod 从当前列表取顺序下一首；
+        playPrev() 取顺序上一首且不清空 tempPlayList（只有 playList()/playListById() 会清空）。
         """
         try:
             rows, _src = self.app.load_lx_rows_for_lists()
@@ -1661,7 +2035,7 @@ class AutoDJController:
                     new_pos.setdefault(lid, idx)
         for lid, p_idx in prev_pos.items():
             n_idx = new_pos.get(lid)
-            if n_idx is not None and n_idx - p_idx == 1:
+            if n_idx is not None and n_idx - p_idx == step:
                 return True
         return False
 
@@ -1674,7 +2048,11 @@ class AutoDJController:
         slipped_tid: Optional[str],
         now: float,
     ) -> Optional[Dict[str, Any]]:
-        """把用户手动「下一首」兑现成推荐队列的下一首（不打断用户已选的具体歌曲，仅针对 next 滑入试听列表的场景）。"""
+        """把用户手动「下一首」兑现成推荐队列的下一首（不打断用户已选的具体歌曲，仅针对 next 滑入试听列表的场景）。
+
+    开播即预排上线后此逻辑退化为兜底：正常情况下洛雪 tempPlayList 里已有预排曲，用户 next 会自然消费它；
+    只有预排落空/被清空（无活跃预排曲）时才会走到这里。
+    """
         del slipped_tid  # 仅用于签名对齐：新滑入的试听列表曲目不需要任何处置
         wall_now = time.time()
         self._manual_next_burst = [t for t in self._manual_next_burst if (wall_now - t) <= 15.0]
@@ -1694,6 +2072,12 @@ class AutoDJController:
             return None
         if self._last_takeover_ts > 0.0 and (now - self._last_takeover_ts) < 1.0:
             return None                                   # 与上一次接管推送防打架（1s 最小间隔）
+        # 兑现/兜底互斥：开播即预排后，用户手动 next 正常会由洛雪直接消费预排曲；仅当预排落空/被清空（无活跃预排曲）
+        # 且刚好有一首预排推送正在飞行中时才避让，避免同一时刻对同一首重复推送。
+        if self._active_prequeued_track is not None:
+            return None
+        if self._last_prequeue_push_ts > 0.0 and (time.time() - self._last_prequeue_push_ts) < 3.0:
+            return None
         # 用户明确说“这首不要了”：被跳过的曲目不进入 _failed_ids（它没坏），仅由既有跳过语义处理
         cand = self._pick_recovery_candidate_locked(now)
         if cand is None:
@@ -1729,7 +2113,7 @@ class AutoDJController:
     ) -> Optional[Dict[str, Any]]:
         """在持锁状态下规划抢救/接管动作（选歌、更新队列与重试记录），实际推送留给锁外执行。"""
         is_confirmed_error = slip_reason in ("mid_song_error", "prequeue_flash_fail", "pending_error_fail")
-        min_gap = 1.0 if is_confirmed_error else self.takeover_cooldown_seconds
+        min_gap = 1.0 if (is_confirmed_error or slip_reason == "stale_prequeue") else self.takeover_cooldown_seconds
         if self._last_takeover_ts > 0.0 and (now - self._last_takeover_ts) < min_gap:
             return None
         if self._consecutive_takeovers >= self.max_consecutive_takeovers:
@@ -1741,6 +2125,27 @@ class AutoDJController:
             )
             self.last_action_ts = now
             return None
+
+        # 情况 0a：此前被用户顶替/立即播放跳过、滞留在洛雪稍后列表里的旧预排曲 X 终于被洛雪消费并开播
+        # → 立刻跳过它，接管播放当前统一队列队首（洛雪无公开移除 API，只能在其出队时自然跳过）
+        if slip_reason == "stale_prequeue":
+            cand = self.queue.head()
+            if cand is None:
+                self.last_action = f"已跳过作废的旧预排曲《{slipped_name}》，当前范围暂无更多候选"
+                self.last_action_ts = now
+                return None
+            push_item, attempt_meta = self._prepare_push(cand, play_later=False, strategy_prefix="autodj_takeover")
+            return {
+                "cand": dict(cand),
+                "push_item": push_item,
+                "attempt_meta": attempt_meta,
+                "force_search": False,
+                "relaxed_search": False,
+                "is_same_song_rescue": False,
+                "slipped_play_id": slipped_play_id,
+                "can_advance": True,
+                "action_text": f"已跳过作废的旧预排曲《{slipped_name}》，自动接管播放队首：《{cand['title']} - {cand['singer']}》",
+            }
 
         # 情况 0b：刚发起抢救/接管的曲目直接报错跳过并滑入试听列表另一首歌 → 立刻把失败曲送冷却并推进下一首
         if slip_reason == "pending_error_fail":
@@ -2013,6 +2418,14 @@ class AutoDJController:
         tid = str(cand.get("track_id") or "")
         with self._lock:
             if opened and self.enabled:
+                # playLater=false 置顶并立刻消费新推的一条；此前若有已预排曲 X（含刚被清空标记的）仍滞留在稍后列表里，
+                # 记作 ghost 并在目标开播后保留追踪，待 X 下次被洛雪消费时自动跳过。
+                if self._active_prequeued_track is not None:
+                    self._remember_stale_prequeued_locked(self._active_prequeued_track)
+                    self._active_prequeued_track = None
+                    self._prequeued_for_play_id = None
+                if self._stale_prequeued_tracks:
+                    self._supersede_target = dict(cand)
                 self._record_attempt(tid, plan["attempt_meta"])
                 self._playing_autodj_track = dict(cand)
                 self._last_recovered = (tid, now)
@@ -2073,17 +2486,43 @@ class AutoDJController:
         pending_tk = self._pending_takeover
         takeover_plan: Optional[Dict[str, Any]] = None
 
+        # 旧预排曲 ghost 追踪：只有在切换到“顶替目标”时保留 ghost（它仍滞留在洛雪稍后列表里），
+        # 之后的下一次切歌要么 ghost 浮出（matched_ghost），要么说明洛雪已清空稍后列表 → 清掉追踪。
+        # 先判目标：顶替目标可能与 ghost 是同一首（如对已预排曲点「立即播放」产生副本），此时是目标落地而非 ghost 浮出。
+        target = self._supersede_target if self._stale_prequeued_tracks else None
+        if not self._stale_prequeued_tracks:
+            self._supersede_target = None
+        is_target = bool(target and _matches_track(target, current_tid, key, singer))
+        matched_ghost = (not is_target) and any(
+            _matches_track(g, current_tid, key, singer) for g in self._stale_prequeued_tracks
+        )
+        if matched_ghost:
+            self._stale_prequeued_tracks = []
+            self._supersede_target = None
+        elif self._stale_prequeued_tracks:
+            if is_target:
+                self._supersede_target = None            # 目标已落地，保留 ghosts 直到下一次切歌
+            else:
+                self._stale_prequeued_tracks = []
+                self._supersede_target = None
+
         matched_preq = _matches_track(preq, current_tid, key, singer)
+        # 旧预排曲浮出且仍是当前统一队列队首（例如抢救/接管期间它一直留在稍后列表里、并未作废）：
+        # 视为正常预排接播，绝不误判为作废曲再重复推送同一首。
+        ghost_is_head = bool(
+            matched_ghost and _matches_track(self.queue.head(), current_tid, key, singer)
+        )
         matched_takeover = (
             pending_tk is not None
             and (now - float(pending_tk.get("pushed_at") or now)) <= 25.0
             and _matches_track(pending_tk, current_tid, key, singer)
         )
 
-        if matched_preq:
+        if matched_preq or ghost_is_head:
             # 预排的歌曲无缝接播成功：消费队列队首，第 2 首顺位前移为新队首并在尾部补齐
-            preq_tid = str(preq.get("track_id") or "")
-            self._playing_autodj_track = preq
+            landing = preq if preq is not None else dict(self.queue.head() or {})
+            preq_tid = str(landing.get("track_id") or "")
+            self._playing_autodj_track = landing
             self._active_prequeued_track = None
             self._prequeued_for_play_id = None
             self._prequeued_flash_failed = None
@@ -2099,7 +2538,7 @@ class AutoDJController:
             self.last_action = f"已无缝接播：《{name} - {singer}》"
             self.last_action_ts = now
         elif matched_takeover:
-            # 自动接管的曲目已顺利开播
+            # 自动接管 / 用户操作顶替的曲目已顺利开播
             tk_tid = str(pending_tk.get("track_id") or "")
             self._playing_autodj_track = dict(pending_tk)
             self._pending_takeover = None
@@ -2122,14 +2561,40 @@ class AutoDJController:
             expected = preq if had_preq else self.queue.head()
             # 若未预排但新歌正好是队首（如用户手动点了队列第 1 首），不算滑入试听列表
             matched_head_unprequeued = (not had_preq) and _matches_track(expected, current_tid, key, singer)
-            slip_reason = (
-                None
-                if matched_head_unprequeued
-                else self._detect_unintended_slip_locked(
+            if matched_ghost:
+                slip_reason: Optional[str] = "stale_prequeue"
+            elif matched_head_unprequeued:
+                slip_reason = None
+            else:
+                slip_reason = self._detect_unintended_slip_locked(
                     prev, prev_play_id, key, current_tid, singer, now, expected, had_preq,
                 )
+            # 用户中途手动切歌（slip_reason is None）时按洛雪 v2.12.7 源码区分：
+            # - 点上一首（playPrev，切到列表顺序上一首）/ 单曲循环自然重播：不清空 tempPlayList → 保留 active preq，绝不重复推；
+            # - 在任意列表/搜索结果点选具体歌曲（playList/playListById 会 clearTempPlayeList）：旧预排曲已被洛雪清空，
+            #   不作 ghost 追踪（否则会误以为它仍滞留），清空 active preq 后按新歌稳定开播 + 同曲冷却补排队首一次；
+            # - 确认滑入/报错/自然播完：旧预排曲可能仍滞留在稍后列表里 → 记作 ghost 兜底跳过。
+            same_as_prev = bool(
+                prev is not None
+                and tracks_equivalent(
+                    str(prev.get("title") or ""), str(prev.get("singer") or ""), name, singer,
+                )
             )
-            self._active_prequeued_track = None
+            prev_in_list = False
+            if had_preq and slip_reason is None and not same_as_prev:
+                prev_in_list = self._is_next_in_playing_list_locked(
+                    str((prev or {}).get("track_id") or ""), current_tid,
+                    (normalize_key(str((prev or {}).get("title") or "")), normalize_key(str((prev or {}).get("singer") or ""))),
+                    key, step=-1,
+                )
+            user_cleared_temp = bool(
+                had_preq and slip_reason is None and not same_as_prev and not prev_in_list
+            )
+            keep_preq = bool(slip_reason is None and had_preq and not user_cleared_temp)
+            if not keep_preq:
+                if had_preq and preq is not None and not user_cleared_temp:
+                    self._remember_stale_prequeued_locked(preq)
+                self._active_prequeued_track = None
             self._prequeued_for_play_id = None
             self._prequeued_flash_failed = None
             self._pending_takeover = None
@@ -2153,7 +2618,7 @@ class AutoDJController:
                 self._error_pulse = None
 
             if takeover_plan is None and slip_reason is None and not had_preq and not matched_head_unprequeued:
-                # 用户手动点「下一首」且洛雪稍后列表为空（尚未到尾声预排窗）→ 滑进了试听列表：
+                # 用户手动点「下一首」且洛雪稍后列表为空（开播预排尚未完成/稍后列表刚被清空）→ 滑进了试听列表：
                 # 把这次 next 兑现成推荐队列的下一首（Auto-DJ 关闭时 evaluate_once 根本不会走到这里）
                 skipped_title = str((prev or {}).get("title") or "")
                 prev_key = (str((prev or {}).get("title") or ""), str((prev or {}).get("singer") or ""))
@@ -2189,7 +2654,12 @@ class AutoDJController:
                 elif not self.queue.is_initialized():
                     self._ensure_queue_locked(now, current_tid=current_tid)
                 if was_tracking and slip_reason is None:
-                    self.last_action = f"跟随你刚点的《{name}》，播至尾声将按队列续播"
+                    self.last_action = f"跟随你刚点的《{name}》，新歌稳定开播后将按队列续播"
+                    if user_cleared_temp:
+                        self.last_action = (
+                            f"跟随你刚点的《{name}》（切歌已清空洛雪稍后列表），"
+                            "新歌稳定开播后将自动补排推荐队列队首"
+                        )
                     self.last_action_ts = now
 
         self._last_play_id = play_id
@@ -2278,6 +2748,8 @@ class AutoDJController:
         queue_changed = False
         had_dislike_only = False
         had_taste_shift = False
+        supersede_old: Optional[Dict[str, Any]] = None
+        supersede_new: Optional[str] = None
 
         with self._lock:
             for ev in events:
@@ -2289,6 +2761,7 @@ class AutoDJController:
                     if self.queue.consume(tid):
                         queue_changed = True
                     if self._active_prequeued_track and str(self._active_prequeued_track.get("track_id")) == tid:
+                        supersede_old = dict(self._active_prequeued_track)
                         self._active_prequeued_track = None
                         self._prequeued_for_play_id = None
                     had_dislike_only = True
@@ -2339,7 +2812,13 @@ class AutoDJController:
                     ) or queue_changed
                 elif had_dislike_only:
                     queue_changed = self._refill_queue_locked(now) or queue_changed
+                if supersede_old is not None:
+                    head = self.queue.head()
+                    supersede_new = str(head["track_id"]) if head else None
 
+        if supersede_old is not None:
+            # 用户经 /api/feedback 等渠道点「不喜欢」的正是已预排进洛雪的那首 → 以新队首立即顶替
+            self._supersede_stale_prequeue(supersede_old, supersede_new, reason="不喜欢", now=now)
         if recover_failed is not None:
             self._handle_source_error(recover_failed[0], recover_failed[1], now)
         elif should_wake and self.enabled:

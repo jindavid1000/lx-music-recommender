@@ -338,14 +338,14 @@ function renderAutoDJ(dj) {
 
   if (subEl) {
     subEl.textContent = on
-      ? "Auto-DJ 已开启 · 将严格按此列表从第 1 首顺序无感续播（可在任意曲目点“设为下一首”或跳过）"
+      ? "Auto-DJ 已开启 · 将严格按此列表从第 1 首顺序无感续播（新歌开播即静默预排下一首；可在任意曲目点“设为下一首”或跳过）"
       : "开启上方 Auto-DJ 后，将严格按此列表从第 1 首顺序自动续播（所见即所播）";
   }
 
   const statBits = [];
-  if (dj.queued_count) statBits.push(`已续播 ${dj.queued_count} 首`);
+  if (dj.queued_count) statBits.push(`已预排 ${dj.queued_count} 首`);
   if (dj.takeover_count) statBits.push(`自动接管 ${dj.takeover_count} 次`);
-  if (dj.manual_next_takeover_count) statBits.push(`下一首兑现 ${dj.manual_next_takeover_count} 次`);
+  if (dj.manual_next_takeover_count) statBits.push(`下一首兜底 ${dj.manual_next_takeover_count} 次`);
   if (dj.prequeue_miss_count) statBits.push(`预排未命中 ${dj.prequeue_miss_count} 次`);
   if (dj.same_song_rescued_count) statBits.push(`同歌换源 ${dj.same_song_rescued_count} 次`);
   if (dj.recovered_count) statBits.push(`切歌补推 ${dj.recovered_count} 次`);
@@ -362,10 +362,14 @@ function renderAutoDJ(dj) {
     ? `<span class="tag lib">曲库直推 ${esc(nxt.playable_sources.join("/"))}</span>`
     : '<span class="tag discover">发现新歌</span>';
   const pinnedBadge = nxt.pinned ? '<span class="pill purple">📌 已置顶</span>' : "";
+  const preqLead = Number(dj.prequeue_on_start_seconds || 0);
+  const preqHint = preqLead > 0
+    ? `开播稳定 ${Math.round(preqLead)}s 后静默预排`
+    : `剩余 ≤ ${Math.round(Number(dj.prequeue_seconds || 35))}s 静默预排`;
   const queueBadge = nxt.prequeued
     ? '<span class="pill ok">✓ 已预排进洛雪</span>'
     : (on
-      ? `<span class="pill accent">⏭ 即将自动续播（剩余 ≤ ${Math.round(Number(dj.prequeue_seconds || 35))}s 静默预排）</span>`
+      ? `<span class="pill accent">⏭ 即将自动续播（${preqHint}）</span>`
       : '<span class="pill">队列第 1 首（开启后自动续播）</span>');
   const reasons = (nxt.reasons || []).join("；");
   const alertHtml = dj.source_alert
@@ -404,7 +408,7 @@ async function toggleAutoDJ() {
     renderRecs();
     showNote(
       r.enabled
-        ? "已开启「无感自动续播 Auto-DJ」：将严格按下方「推荐连播队列」顺序在尾声静默预排，不打断当前播放。"
+        ? "已开启「无感自动续播 Auto-DJ」：新歌稳定开播即静默预排下方「推荐连播队列」队首，手动「下一首」或播完都会自然接播；改主意时以新队首立即顶替，平时不打断当前播放。"
         : "已关闭自动续播 Auto-DJ。",
       r.enabled ? "ok" : ""
     );

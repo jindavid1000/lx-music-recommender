@@ -329,10 +329,13 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                     self.assertEqual(st2["takeover_count"], 2)
                     self.assertIn("d:yanyuan", app.autodj._failed_ids)
 
-                    # 若顺延曲也超时未响应：can_advance=False 止损，绝不死循环！
+                    # 若顺延曲也超时未响应：can_advance=False 止损，绝不再继续接管推送（不死循环）！
                     col.latest["progress"] = 20.0
                     app.autodj.evaluate_once(now=1220.0)
-                    self.assertEqual(len(calls), 3)
+                    takeover_calls = [c for c in calls if not c[1].get("play_later")]
+                    self.assertEqual(len(takeover_calls), 2)       # 仍只有 2 次接管推送，没有第 3 次
+                    # 旧预排曲（ghost）滞留期间只待命不追加，之后任何预排（play_later=True）都不算接管
+                    self.assertTrue(all(c[1].get("play_later") for c in calls[3:]))
             finally:
                 app.autodj.stop()
                 app.store.close()
@@ -420,7 +423,8 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                 app.store.close()
 
     def test_30s_trial_truncation_unprequeued_triggers_immediate_head_takeover(self):
-        """30s 试听截断（总长 >60s 但在 ~29.5s 突然自然跳歌、尚未进入预排窗）→ 立刻接管播放 RecQueue 队首。"""
+        """30s 试听截断（总长 >60s 但在 ~29.5s 突然自然跳歌、且尚未预排）→ 立刻接管播放 RecQueue 队首。
+        关闭开播即预排（prequeue_on_start_seconds=0）以覆盖“开播预排落空/未预排”的兜底路径。"""
         with tempfile.TemporaryDirectory() as td:
             _cfg, app = _make_app(Path(td))
             app.autodj.poll_seconds = 60.0
@@ -431,6 +435,7 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                 app.collector = col
                 with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
                     app.autodj.configure(enabled=True, scope="discover", limit=5, prequeue_seconds=35.0, min_played_seconds=15.0)
+                    app.autodj.prequeue_on_start_seconds = 0.0
                     app.autodj.stop()
                     app.autodj._last_play_id = None
                     app.autodj.evaluate_once(now=1000.0)
@@ -480,7 +485,9 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                     app.autodj.evaluate_once(now=1085.0)
                     col.latest.update({"name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 1.0})
                     st1 = app.autodj.evaluate_once(now=1086.0)
-                    self.assertEqual(calls, [])
+                    self.assertEqual([c for c in calls if not c[1].get("play_later")], [])
+                    self.assertEqual(len(calls), 1)               # 仅开播稳定 3s 后的正常静默预排
+                    self.assertTrue(calls[0][1]["play_later"])
                     self.assertEqual(st1["takeover_count"], 0)
                     self.assertIn("跟随你刚点的", st1["last_action"])
 
@@ -491,7 +498,7 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                     app.autodj.evaluate_once(now=1116.0)
                     col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 1.0})
                     st2 = app.autodj.evaluate_once(now=1118.0)
-                    self.assertEqual(calls, [])
+                    self.assertEqual([c for c in calls if not c[1].get("play_later")], [])
                     self.assertEqual(st2["takeover_count"], 0)
 
                     # 3) 单曲循环重播（同一首歌播到末尾后以新 play_id 从头重播）：绝不接管！
@@ -614,14 +621,14 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                     app.autodj._last_play_id = None
                     app.autodj.evaluate_once(now=1000.0)
 
-                    # 正常播到 95s（远未到尾声预排窗口）
-                    col.latest["progress"] = 95.0
-                    app.autodj.evaluate_once(now=1085.0)
+                    # 开播仅 1s（未满开播稳定 3s 预排判定）→ 尚未预排，稍后列表为空
+                    col.latest["progress"] = 10.5
+                    app.autodj.evaluate_once(now=1001.0)
                     self.assertEqual(calls, [])
 
-                    # 用户点「下一首」：洛雪 tempPlayList 为空，按列表顺序滑到试听列表下一首《美人鱼》！
+                    # 用户立刻点「下一首」：洛雪 tempPlayList 为空，按列表顺序滑到试听列表下一首《美人鱼》！
                     col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
-                    st = app.autodj.evaluate_once(now=1086.0)
+                    st = app.autodj.evaluate_once(now=1001.5)
 
                     self.assertEqual(len(calls), 1)
                     self.assertFalse(calls[0][1]["play_later"])
@@ -714,9 +721,11 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                     app.autodj.evaluate_once(now=2000.0)
                     col.latest["progress"] = 95.0
                     app.autodj.evaluate_once(now=2085.0)
+                    self.assertEqual(len(calls), 1)                    # 稳定开播 3s 后已静默预排 1 首
+                    self.assertTrue(calls[0][1]["play_later"])
                     col.latest.update({"status": "playing", "name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 0.5})
                     st_pick = app.autodj.evaluate_once(now=2086.0)
-                    self.assertEqual(calls, [])                        # 不接管，只跟随
+                    self.assertEqual(len(calls), 1)                    # 不接管、也不重复预排，只跟随
                     self.assertIn("跟随你刚点的", st_pick["last_action"])
 
                     # c) 暂停态下点 next：洛雪切到下一首但保持 paused → 不抢播
@@ -731,7 +740,7 @@ class TestAutoDJTakeoverAndSovereignty(unittest.TestCase):
                     ]
                     col.latest.update({"status": "paused", "name": "十年", "singer": "陈奕迅", "duration": 205.0, "progress": 0.0})
                     st_paused = app.autodj.evaluate_once(now=2102.0)
-                    self.assertEqual(calls, [])                        # 暂停态绝不抢播
+                    self.assertEqual([c for c in calls if not c[1].get("play_later")], [])   # 暂停态绝不抢播
                     self.assertEqual(st_paused["phase"], "paused")
 
                     # d) 看板「立即播放」绝不误判为手动 next
@@ -769,10 +778,11 @@ class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
                     app.autodj._last_play_id = None
                     app.autodj.evaluate_once(now=1000.0)
 
-                    # 正常播到第 60s
+                    # 正常播到第 60s（稳定开播 3s 后已静默预排队首 1 首）
                     col.latest["progress"] = 60.0
                     app.autodj.evaluate_once(now=1050.0)
-                    self.assertEqual(calls, [])
+                    self.assertEqual(len(calls), 1)
+                    self.assertTrue(calls[0][1]["play_later"])
 
                     # SSE 闪出 1 秒 status=error（随后洛雪 handleError -> setStop 可能发 paused）
                     app.autodj.on_player_state({"status": "error", "name": "江南", "singer": "林俊杰", "duration": 267.0, "progress": 60.0})
@@ -782,10 +792,10 @@ class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
                     col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
                     st = app.autodj.evaluate_once(now=1051.5)
 
-                    self.assertEqual(len(calls), 1)
-                    self.assertEqual(calls[0][0][0]["track_id"], "l:jiangnan")
-                    self.assertEqual(calls[0][0][0]["source"], "wy")
-                    self.assertFalse(calls[0][1]["play_later"])
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[1][0][0]["track_id"], "l:jiangnan")
+                    self.assertEqual(calls[1][0][0]["source"], "wy")
+                    self.assertFalse(calls[1][1]["play_later"])
                     self.assertEqual(st["same_song_rescued_count"], 1)
                     self.assertEqual(st["takeover_count"], 0)
                     self.assertIn("抢救同一首歌", st["last_action"])
@@ -809,15 +819,17 @@ class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
                     app.autodj.evaluate_once(now=2000.0)
                     col.latest["progress"] = 60.0
                     app.autodj.evaluate_once(now=2050.0)
+                    self.assertEqual(len(calls), 1)
+                    self.assertTrue(calls[0][1]["play_later"])
 
                     app.autodj.on_player_state({"status": "error", "name": "发如雪", "singer": "周杰伦", "duration": 301.0, "progress": 60.0})
                     col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
                     st = app.autodj.evaluate_once(now=2051.2)
 
-                    self.assertEqual(len(calls), 1)
-                    self.assertEqual(calls[0][0][0]["track_id"], "d:faxue")
-                    self.assertFalse(calls[0][1]["play_later"])
-                    self.assertTrue(calls[0][1].get("relaxed_search"))
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[1][0][0]["track_id"], "d:faxue")
+                    self.assertFalse(calls[1][1]["play_later"])
+                    self.assertTrue(calls[1][1].get("relaxed_search"))
                     self.assertEqual(st["same_song_rescued_count"], 1)
             finally:
                 app.autodj.stop()
@@ -903,14 +915,16 @@ class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
                     app.autodj.on_player_state({"status": "playing", "name": "发如雪", "singer": "周杰伦", "duration": 301.0, "progress": 62.0})
                     col.latest["progress"] = 62.0
                     st_rec = app.autodj.evaluate_once(now=1003.0)
-                    self.assertEqual(calls, [])
+                    self.assertEqual([c for c in calls if not c[1].get("play_later")], [])
+                    self.assertEqual(len(calls), 1)               # 稳定开播 3s 后的正常静默预排，不算干预
+                    self.assertTrue(calls[0][1]["play_later"])
                     self.assertEqual(st_rec["same_song_rescued_count"], 0)
                     self.assertEqual(st_rec["takeover_count"], 0)
 
                     # 之后用户在 70s 手动切到《爱笑的眼睛》：绝不误接管！
                     col.latest.update({"status": "playing", "name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 1.0})
                     st_manual = app.autodj.evaluate_once(now=1011.0)
-                    self.assertEqual(calls, [])
+                    self.assertEqual([c for c in calls if not c[1].get("play_later")], [])
                     self.assertEqual(st_manual["same_song_rescued_count"], 0)
                     self.assertEqual(st_manual["takeover_count"], 0)
                     self.assertIn("跟随你刚点的", st_manual["last_action"])
@@ -935,10 +949,12 @@ class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
                     app.autodj.evaluate_once(now=1000.0)
                     col.latest["progress"] = 60.0
                     app.autodj.evaluate_once(now=1050.0)
+                    self.assertEqual(len(calls), 1)                # 稳定开播后的正常静默预排
+                    self.assertTrue(calls[0][1]["play_later"])
 
                     col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 1.0})
                     st = app.autodj.evaluate_once(now=1052.0)
-                    self.assertEqual(calls, [])
+                    self.assertEqual([c for c in calls if not c[1].get("play_later")], [])
                     self.assertEqual(st["same_song_rescued_count"], 0)
                     self.assertEqual(st["takeover_count"], 0)
                     self.assertIn("跟随你刚点的", st["last_action"])
@@ -1100,6 +1116,481 @@ class TestMidSongErrorPulseAndEquivalence(unittest.TestCase):
                 app.autodj._pending_takeover = None
                 app.autodj.on_player_state({"status": "error", "name": "爱笑的眼睛", "singer": "林俊杰", "duration": 0.0, "progress": 0.0})
                 self.assertIsNone(app.autodj._error_pulse)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+
+class TestPrequeueOnStartAndStaleHandling(unittest.TestCase):
+    """开播即预排策略：稳定开播 3s 静默预排、自然消费、看板顶替与 ghost 跳过、清空/重播冷却补排、零推送边界。"""
+
+    def test_recommended_track_start_prequeues_next_and_manual_next_consumes_naturally(self):
+        """推荐曲开播同样 3s 后预排下一首；用户手动 next 命中已预排曲由洛雪自然消费，不触发任何接管推送。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                col = FakeCollector({"status": "playing", "name": "你还要我怎样", "singer": "薛之谦",
+                                     "duration": 200.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+                    self.assertEqual(calls, [])
+
+                    # 稳定播放 3s → 立刻预排队首（play_later=True）
+                    col.latest["progress"] = 13.0
+                    st = app.autodj.evaluate_once(now=1003.0)
+                    self.assertEqual(len(calls), 1)
+                    self.assertTrue(calls[0][1]["play_later"])
+                    tid0 = calls[0][0][0]["track_id"]
+                    self.assertEqual(st["prequeued_track_id"], tid0)
+                    self.assertTrue(st["next_up"]["prequeued"])
+                    self.assertIsNotNone(st["next_up"].get("prequeued_at"))
+
+                    # 用户 20s 时手动点「下一首」：洛雪 playNext 消费 tempPlayList[0] → 自然接到 tid0
+                    tr0 = app.catalog.get(tid0)
+                    col.latest.update({"name": tr0.title, "singer": tr0.artist_name,
+                                       "duration": float(tr0.duration), "progress": 1.0})
+                    st_land = app.autodj.evaluate_once(now=1020.0)
+                    self.assertEqual(len(calls), 1)                  # 自然消费，绝无 play_later=False 接管
+                    self.assertIn("已无缝接播", st_land["last_action"])
+                    self.assertEqual(st_land["manual_next_takeover_count"], 0)
+                    self.assertEqual(st_land["takeover_count"], 0)
+                    self.assertNotEqual(st_land["next_up"]["track_id"], tid0)
+
+                    # 推荐曲开播稳定 3s 后，同样立刻预排下一首
+                    col.latest["progress"] = 4.5
+                    st2 = app.autodj.evaluate_once(now=1023.5)
+                    self.assertEqual(len(calls), 2)
+                    self.assertTrue(calls[1][1]["play_later"])
+                    tid1 = calls[1][0][0]["track_id"]
+                    self.assertNotEqual(tid1, tid0)
+                    self.assertEqual(st2["prequeued_track_id"], tid1)
+                    self.assertEqual(st2["phase"], "prequeued")
+
+                    # 尾声窗口兜底绝不重复推
+                    col.latest["progress"] = 195.0
+                    app.autodj.evaluate_once(now=1215.0)
+                    self.assertEqual(len(calls), 2)
+                    self.assertTrue(all(c[1].get("play_later") for c in calls))
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_dashboard_reroll_supersedes_stale_prequeue_and_ghost_surfaces_skipped(self):
+        """看板「换一首」旧预排无法移除 → 立即以新队首 playLater=False 顶替并记 ghost；目标落地不重复，ghost 浮出自动跳过。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                t0 = time.time()
+                col = FakeCollector({"status": "playing", "name": "你还要我怎样", "singer": "薛之谦",
+                                     "duration": 200.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=t0)
+                    col.latest["progress"] = 13.0
+                    app.autodj.evaluate_once(now=t0 + 3.0)
+                    self.assertEqual(len(calls), 1)
+                    old_tid = calls[0][0][0]["track_id"]
+                    self.assertTrue(calls[0][1]["play_later"])
+
+                    # 看板点「换一首」：旧预排记 ghost，立即顶替为新队首
+                    st_rr = app.autodj.action("reroll")
+                    self.assertEqual(len(calls), 2)
+                    self.assertFalse(calls[1][1]["play_later"])
+                    new_tid = calls[1][0][0]["track_id"]
+                    self.assertNotEqual(new_tid, old_tid)
+                    self.assertIn("autodj_supersede", calls[1][0][0]["strategy_id"])
+                    self.assertIn("换一首", st_rr["last_action"])
+                    self.assertIsNone(st_rr["prequeued_track_id"])
+                    self.assertEqual([g["track_id"] for g in app.autodj._stale_prequeued_tracks], [old_tid])
+
+                    # 自动队列刷新（尾部补齐/配方微调）绝不触发再次顶替
+                    app.autodj.ensure_queue(now=t0 + 4.0)
+                    app.autodj.on_mix_updated()
+                    self.assertEqual(len(calls), 2)
+                    self.assertIsNotNone(app.autodj._pending_takeover)
+
+                    # 顶替目标开播：识别为目标落地而非 ghost 浮出，不重复推送
+                    tr_new = app.catalog.get(new_tid)
+                    col.latest.update({"name": tr_new.title, "singer": tr_new.artist_name,
+                                       "duration": float(tr_new.duration), "progress": 1.0})
+                    st_land = app.autodj.evaluate_once(now=t0 + 5.0)
+                    self.assertEqual(len(calls), 2)
+                    self.assertIn("已自动接管开播", st_land["last_action"])
+                    self.assertEqual([g["track_id"] for g in app.autodj._stale_prequeued_tracks], [old_tid])
+
+                    # ghost 滞留期间绝不往后追加预排（即使已稳定播放 >3s）
+                    col.latest["progress"] = 6.0
+                    st_wait = app.autodj.evaluate_once(now=t0 + 9.0)
+                    self.assertEqual(len(calls), 2)
+                    self.assertIn("旧预排曲", st_wait["phase_label"])
+
+                    # 旧预排曲终于被洛雪消费浮出 → 自动跳过并接管当前队首（不重复播放旧曲）
+                    head_tid = app.autodj.queue.head()["track_id"]
+                    tr_old = app.catalog.get(old_tid)
+                    col.latest.update({"name": tr_old.title, "singer": tr_old.artist_name,
+                                       "duration": float(tr_old.duration), "progress": 0.5})
+                    st_ghost = app.autodj.evaluate_once(now=t0 + 20.0)
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(calls[2][0][0]["track_id"], head_tid)
+                    self.assertFalse(calls[2][1]["play_later"])
+                    self.assertIn("已跳过作废的旧预排曲", st_ghost["last_action"])
+                    self.assertEqual(app.autodj._stale_prequeued_tracks, [])
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_dashboard_pin_next_and_paused_supersede_no_push_and_no_storm(self):
+        """看板「设为下一首」顶替一次后不风暴；暂停态改主意只记录提示、绝不抢播。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                t0 = time.time()
+                col = FakeCollector({"status": "playing", "name": "你还要我怎样", "singer": "薛之谦",
+                                     "duration": 200.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=t0)
+                    col.latest["progress"] = 13.0
+                    app.autodj.evaluate_once(now=t0 + 3.0)
+                    old_tid = calls[0][0][0]["track_id"]
+
+                    # 设为下一首 → 顶替新队首一次
+                    st_pin = app.autodj.action("pin_next", track_id="d:faxue")
+                    self.assertEqual(len(calls), 2)
+                    self.assertFalse(calls[1][1]["play_later"])
+                    self.assertEqual(calls[1][0][0]["track_id"], "d:faxue")
+                    self.assertIn("设为下一首", st_pin["last_action"])
+                    self.assertEqual([g["track_id"] for g in app.autodj._stale_prequeued_tracks], [old_tid])
+
+                    # 连续看板操作不再产生第 3 次推送（无风暴）
+                    app.autodj.action("dislike", track_id="d:yanyuan")
+                    app.autodj.action("reroll", track_id="d:trad")
+                    self.assertEqual(len(calls), 2)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                t0 = time.time()
+                col = FakeCollector({"status": "playing", "name": "你还要我怎样", "singer": "薛之谦",
+                                     "duration": 200.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=t0)
+                    col.latest["progress"] = 13.0
+                    app.autodj.evaluate_once(now=t0 + 3.0)
+                    self.assertEqual(len(calls), 1)
+                    old_tid = calls[0][0][0]["track_id"]
+
+                    col.latest["status"] = "paused"
+                    app.autodj.evaluate_once(now=t0 + 10.0)
+                    st_paused = app.autodj.action("pin_next", track_id="d:faxue")
+                    self.assertEqual(len(calls), 1)                  # 暂停态绝不抢播
+                    self.assertIn("恢复播放后将自动跳过", st_paused["last_action"])
+                    self.assertIsNone(st_paused["prequeued_track_id"])
+                    self.assertEqual([g["track_id"] for g in app.autodj._stale_prequeued_tracks], [old_tid])
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_replay_current_song_requeues_after_cooldown_without_storm(self):
+        """用户重播当前曲（洛雪 playListById 清空稍后列表）→ 不记 ghost，稳定 3s 且过同曲冷却后按队首补排一次，防风暴。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                col = FakeCollector({"status": "playing", "name": "你还要我怎样", "singer": "薛之谦",
+                                     "duration": 200.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+                    col.latest["progress"] = 13.0
+                    app.autodj.evaluate_once(now=1003.0)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][0][0]["track_id"], app.autodj.queue.head()["track_id"])
+
+                    # 开播 3s 预排后不久（距上次预排仅 3s）用户重播当前曲：进度从 60s 跳回 1.0（同一播放实例）
+                    col.latest["progress"] = 60.0
+                    app.autodj.evaluate_once(now=1005.0)
+                    col.latest["progress"] = 1.0
+                    st_rep = app.autodj.evaluate_once(now=1006.0)
+                    self.assertEqual(len(calls), 1)
+                    self.assertIsNone(st_rep["prequeued_track_id"])
+                    self.assertIn("检测到重播", st_rep["last_action"])
+                    self.assertEqual(app.autodj._stale_prequeued_tracks, [])
+
+                    # 稳定不足 3s：不补排
+                    col.latest["progress"] = 3.0
+                    app.autodj.evaluate_once(now=1008.0)
+                    self.assertEqual(len(calls), 1)
+
+                    # 稳定已满 3s 但距上次预排仅 7s（同曲冷却 15s）：仍不补排
+                    col.latest["progress"] = 5.0
+                    app.autodj.evaluate_once(now=1010.0)
+                    self.assertEqual(len(calls), 1)
+
+                    # 冷却过后（16s ≥ 15s）稳定开播：按队首补排一次
+                    col.latest["progress"] = 14.0
+                    st_re = app.autodj.evaluate_once(now=1019.0)
+                    self.assertEqual(len(calls), 2)
+                    self.assertTrue(calls[1][1]["play_later"])
+                    self.assertEqual(calls[1][0][0]["track_id"], st_re["next_up"]["track_id"])
+                    self.assertEqual(st_re["prequeued_track_id"], calls[1][0][0]["track_id"])
+                    self.assertEqual(st_re["phase"], "prequeued")
+
+                    # 幂等：后续 tick 不再重复推
+                    col.latest["progress"] = 20.0
+                    app.autodj.evaluate_once(now=1022.0)
+                    self.assertEqual(len(calls), 2)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_prev_button_keeps_prequeue_while_manual_pick_clears_and_requeues(self):
+        """点上一首（playPrev 不清空 tempPlayList）保留预排不重复；在列表点选非相邻歌曲（playList 清空）则稳定后补排。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                app._lx_list_rows = [
+                    {"name": "你还要我怎样", "singer": "薛之谦", "list_id": "default", "order": 10, "entry": {"list_ids": ["default"]}},
+                    {"name": "美人鱼", "singer": "林俊杰", "list_id": "default", "order": 20, "entry": {"list_ids": ["default"]}},
+                    {"name": "爱笑的眼睛", "singer": "林俊杰", "list_id": "default", "order": 30, "entry": {"list_ids": ["default"]}},
+                ]
+                app._lx_list_rows_ts = time.time()
+                col = FakeCollector({"status": "playing", "name": "美人鱼", "singer": "林俊杰",
+                                     "duration": 254.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+                    col.latest["progress"] = 13.0
+                    st0 = app.autodj.evaluate_once(now=1003.0)
+                    self.assertEqual(len(calls), 1)
+                    x_tid = calls[0][0][0]["track_id"]
+                    self.assertEqual(st0["prequeued_track_id"], x_tid)
+
+                    # 点「上一首」切到列表顺序上一首：洛雪 playPrev 不清空稍后列表 → 保留预排、不重复推
+                    col.latest.update({"name": "你还要我怎样", "singer": "薛之谦", "duration": 200.0, "progress": 1.0})
+                    st_prev = app.autodj.evaluate_once(now=1010.0)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(st_prev["prequeued_track_id"], x_tid)
+                    self.assertIn("跟随你刚点的", st_prev["last_action"])
+                    col.latest["progress"] = 15.0
+                    app.autodj.evaluate_once(now=1025.0)
+                    self.assertEqual(len(calls), 1)
+
+                    # 在列表点选非相邻的《爱笑的眼睛》：洛雪 playList 清空稍后列表 → 旧预排不作 ghost
+                    col.latest.update({"name": "爱笑的眼睛", "singer": "林俊杰", "duration": 253.0, "progress": 1.0})
+                    st_pick = app.autodj.evaluate_once(now=1030.0)
+                    self.assertEqual(len(calls), 1)
+                    self.assertIsNone(st_pick["prequeued_track_id"])
+                    self.assertIn("清空", st_pick["last_action"])
+                    self.assertEqual(app.autodj._stale_prequeued_tracks, [])
+
+                    # 新歌稳定开播 3s 后按当前上下文队首补排一次
+                    col.latest["progress"] = 5.0
+                    st_re = app.autodj.evaluate_once(now=1034.0)
+                    self.assertEqual(len(calls), 2)
+                    self.assertTrue(calls[1][1]["play_later"])
+                    self.assertEqual(calls[1][0][0]["track_id"], st_re["next_up"]["track_id"])
+                    self.assertEqual(st_re["phase"], "prequeued")
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_rescue_with_prequeued_track_keeps_valid_ghost_then_lands_naturally(self):
+        """中途报错抢救同一首歌时旧预排曲仍留在稍后列表且仍是队首：不追加预排、不重复推送，播完后自然接播并续排下一首。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            app._note_source_result("kw", False, "江南")
+            app._note_source_result("wy", True)
+            calls = []
+            try:
+                col = FakeCollector({"status": "playing", "name": "江南", "singer": "林俊杰",
+                                     "duration": 267.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="mixed", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+                    col.latest["progress"] = 13.0
+                    app.autodj.evaluate_once(now=1003.0)
+                    self.assertEqual(len(calls), 1)
+                    x_tid = calls[0][0][0]["track_id"]
+                    self.assertEqual(app.autodj.queue.head()["track_id"], x_tid)
+
+                    # 播到 60s 中途 error 滑入《美人鱼》→ 抢救同一首歌（wy 健康源）
+                    col.latest["progress"] = 60.0
+                    app.autodj.evaluate_once(now=1050.0)
+                    app.autodj.on_player_state({"status": "error", "name": "江南", "singer": "林俊杰", "duration": 267.0, "progress": 60.0})
+                    app.autodj.on_player_state({"status": "paused", "name": "江南", "singer": "林俊杰", "duration": 267.0, "progress": 60.0})
+                    col.latest.update({"status": "playing", "name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    st_res = app.autodj.evaluate_once(now=1051.5)
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[1][0][0]["track_id"], "l:jiangnan")
+                    self.assertEqual(calls[1][0][0]["source"], "wy")
+                    self.assertFalse(calls[1][1]["play_later"])
+                    self.assertEqual(st_res["same_song_rescued_count"], 1)
+
+                    # 抢救曲落地开播：旧预排 X 仍是队首，保留 ghost 且不追加预排
+                    col.latest.update({"status": "playing", "name": "江南", "singer": "林俊杰", "duration": 267.0, "progress": 1.0})
+                    st_land = app.autodj.evaluate_once(now=1053.0)
+                    self.assertIn("已自动接管开播", st_land["last_action"])
+                    self.assertEqual([g["track_id"] for g in app.autodj._stale_prequeued_tracks], [x_tid])
+                    col.latest["progress"] = 8.0
+                    st_wait = app.autodj.evaluate_once(now=1060.0)
+                    self.assertEqual(len(calls), 2)
+                    self.assertIn("旧预排曲仍待接播", st_wait["phase_label"])
+
+                    # 抢救曲播完，洛雪自然消费稍后列表里的 X：识别为有效队首接播，不重复推送、不触发接管
+                    tr_x = app.catalog.get(x_tid)
+                    col.latest.update({"name": tr_x.title, "singer": tr_x.artist_name,
+                                       "duration": float(tr_x.duration), "progress": 1.0})
+                    st_x = app.autodj.evaluate_once(now=1300.0)
+                    self.assertEqual(len(calls), 2)
+                    self.assertIn("已无缝接播", st_x["last_action"])
+                    self.assertEqual(app.autodj._stale_prequeued_tracks, [])
+                    self.assertEqual(st_x["takeover_count"], 0)
+                    self.assertNotEqual(st_x["next_up"]["track_id"], x_tid)
+
+                    # X 开播稳定 3s 后正常预排新的队首
+                    col.latest["progress"] = 5.0
+                    st_next = app.autodj.evaluate_once(now=1304.0)
+                    self.assertEqual(len(calls), 3)
+                    self.assertTrue(calls[2][1]["play_later"])
+                    self.assertNotEqual(calls[2][0][0]["track_id"], x_tid)
+                    self.assertEqual(st_next["phase"], "prequeued")
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_recipe_and_scope_switch_supersede_stale_prequeue_once_without_storm(self):
+        """看板切换推荐配方/推荐范围：旧预排记 ghost 并立即顶替新队首一次；随后自动刷新/再切换不风暴。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                t0 = time.time()
+                col = FakeCollector({"status": "playing", "name": "你还要我怎样", "singer": "薛之谦",
+                                     "duration": 200.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=t0)
+                    col.latest["progress"] = 13.0
+                    app.autodj.evaluate_once(now=t0 + 3.0)
+                    old_tid = calls[0][0][0]["track_id"]
+
+                    # 切换推荐配方（联动 scope）：顶替一次
+                    app.autodj.on_mix_updated(target_scope="mixed")
+                    self.assertEqual(len(calls), 2)
+                    self.assertFalse(calls[1][1]["play_later"])
+                    self.assertIn("autodj_supersede", calls[1][0][0]["strategy_id"])
+                    self.assertIn("切换推荐配方", app.autodj.last_action)
+                    self.assertEqual([g["track_id"] for g in app.autodj._stale_prequeued_tracks], [old_tid])
+
+                    # 配方再次刷新 / 连续看板操作：绝不再追加推送
+                    app.autodj.on_mix_updated()
+                    app.autodj.action("dislike", track_id="d:faxue")
+                    self.assertEqual(len(calls), 2)
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                t0 = time.time()
+                col = FakeCollector({"status": "playing", "name": "你还要我怎样", "singer": "薛之谦",
+                                     "duration": 200.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=True, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=t0)
+                    col.latest["progress"] = 13.0
+                    app.autodj.evaluate_once(now=t0 + 3.0)
+                    old_tid = calls[0][0][0]["track_id"]
+
+                    # 切换推荐范围：顶替一次
+                    st_scope = app.autodj.configure(scope="mixed")
+                    self.assertEqual(len(calls), 2)
+                    self.assertFalse(calls[1][1]["play_later"])
+                    self.assertIn("切换推荐范围/种子", st_scope["last_action"])
+                    self.assertEqual([g["track_id"] for g in app.autodj._stale_prequeued_tracks], [old_tid])
+            finally:
+                app.autodj.stop()
+                app.store.close()
+
+    def test_autodj_off_never_pushes_even_on_start_or_manual_next(self):
+        """Auto-DJ 关闭时：开播 3s、手动 next 滑入试听列表等任何路径都零推送。"""
+        with tempfile.TemporaryDirectory() as td:
+            _cfg, app = _make_app(Path(td))
+            app.autodj.poll_seconds = 60.0
+            calls = []
+            try:
+                app._lx_list_rows = [
+                    {"name": "你还要我怎样", "singer": "薛之谦", "list_id": "default", "order": 10, "entry": {"list_ids": ["default"]}},
+                    {"name": "美人鱼", "singer": "林俊杰", "list_id": "default", "order": 20, "entry": {"list_ids": ["default"]}},
+                ]
+                app._lx_list_rows_ts = time.time()
+                col = FakeCollector({"status": "playing", "name": "你还要我怎样", "singer": "薛之谦",
+                                     "duration": 200.0, "progress": 10.0, "volume": 100, "mute": False})
+                app.collector = col
+                with mock.patch.object(app, "push", side_effect=lambda items, **kw: (calls.append((items, kw)), [{"url": "u", "opened": True}])[1]):
+                    app.autodj.configure(enabled=False, scope="discover", limit=5)
+                    app.autodj.stop()
+                    app.autodj._last_play_id = None
+                    app.autodj.evaluate_once(now=1000.0)
+                    col.latest["progress"] = 13.0
+                    st1 = app.autodj.evaluate_once(now=1003.0)
+                    self.assertEqual(st1["phase"], "off")
+                    col.latest.update({"name": "美人鱼", "singer": "林俊杰", "duration": 254.0, "progress": 0.5})
+                    st2 = app.autodj.evaluate_once(now=1010.0)
+                    self.assertEqual(st2["phase"], "off")
+                    col.latest["progress"] = 5.0
+                    app.autodj.evaluate_once(now=1020.0)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(st2["queued_count"], 0)
             finally:
                 app.autodj.stop()
                 app.store.close()

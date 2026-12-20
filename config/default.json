@@ -191,6 +191,8 @@
     "prequeue_seconds": 35.0,
     "prequeue_ratio": 0.75,
     "min_played_seconds": 15.0,
+    "prequeue_on_start_seconds": 3.0,
+    "prequeue_requeue_cooldown_seconds": 15.0,
     "poll_seconds": 2.0,
     "error_cooldown_minutes": 30.0,
     "max_consecutive_errors": 5,
