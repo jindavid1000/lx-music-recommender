@@ -160,7 +160,9 @@
     "tags_from_audio_features": false,
     "tags_from_lyrics": false,
     "push_limit": 10,
-    "scheme": "lxmusic"
+    "scheme": "lxmusic",
+    "auto_launch": false,
+    "launch_cooldown_seconds": 15.0
   },
   "discover": {
     "max_tracks": 500,
@@ -174,7 +176,25 @@
   "server": {
     "host": "127.0.0.1",
     "port": 23340,
-    "auto_collect": true
+    "auto_collect": true,
+    "mode": "lx",
+    "token_file": "remote_token"
+  },
+  "source": {
+    "host": "127.0.0.1",
+    "port": 23350,
+    "node_bin": "node",
+    "script_json": "~/Library/Application Support/lx-music-desktop/LxDatas/user_api.json",
+    "script": "",
+    "api_id": "",
+    "quality": "320k",
+    "start_timeout_seconds": 12
+  },
+  "standalone": {
+    "host": "0.0.0.0",
+    "port": 23341,
+    "data_dir": "data/server",
+    "seed_from": "~/Library/Application Support/lxrec/data"
   },
   "mix": {
     "preset": "balanced",

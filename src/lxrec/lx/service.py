@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..config import Config, PROJECT_ROOT
+from .. import remote
 
 LABEL = "com.lxrec.daemon"
 PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
@@ -88,6 +89,9 @@ def stage_runtime(cfg: Config, project_root: Path = PROJECT_ROOT, target: Path =
         sfile = src_data / fname
         dfile = dst_data / fname
         if not sfile.exists():
+            continue
+        # 线上事件库 lxrec.db 以运行目录为准：一旦存在绝不从仓库快照覆盖（否则会把在线事件/偏好/队列冲掉）
+        if fname == "lxrec.db" and dfile.exists():
             continue
         if not dfile.exists() or sfile.stat().st_mtime > dfile.stat().st_mtime:
             shutil.copy2(sfile, dfile)
@@ -189,7 +193,7 @@ def install(cfg: Config, port: Optional[int] = None, plist_path: Path = PLIST_PA
     http_status = None
     deadline = time.time() + 10.0
     while time.time() < deadline:
-        http_status = probe_http(host, srv_port, timeout=1.5)
+        http_status = probe_http(remote.connect_host(host), srv_port, timeout=1.5)
         if http_status is not None:
             break
         time.sleep(0.35)
@@ -199,7 +203,7 @@ def install(cfg: Config, port: Optional[int] = None, plist_path: Path = PLIST_PA
         "runtime_root": str(run_root),
         "plist": str(plist_path),
         "log": str(log_file),
-        "url": f"http://{host}:{srv_port}",
+        "url": f"http://{remote.connect_host(host)}:{srv_port}",
         "running": http_status is not None,
         "http_status": http_status,
     }
@@ -233,7 +237,7 @@ def status(cfg: Config, port: Optional[int] = None, plist_path: Path = PLIST_PAT
                 except ValueError:
                     pass
                 break
-    http_status = probe_http(host, srv_port, timeout=2.0)
+    http_status = probe_http(remote.connect_host(host), srv_port, timeout=2.0)
     log_file = _active_log_path(cfg, plist_path)
     return {
         "label": LABEL,
@@ -241,7 +245,7 @@ def status(cfg: Config, port: Optional[int] = None, plist_path: Path = PLIST_PAT
         "plist_exists": plist_path.exists(),
         "loaded": loaded,
         "pid": pid,
-        "url": f"http://{host}:{srv_port}",
+        "url": f"http://{remote.connect_host(host)}:{srv_port}",
         "http_reachable": http_status is not None,
         "http_status": http_status,
         "log": str(log_file),
@@ -263,7 +267,7 @@ def restart(cfg: Config, port: Optional[int] = None, plist_path: Path = PLIST_PA
     host = str(cfg.get("server.host", "127.0.0.1"))
     deadline = time.time() + 10.0
     while time.time() < deadline:
-        if probe_http(host, srv_port, timeout=1.5) is not None:
+        if probe_http(remote.connect_host(host), srv_port, timeout=1.5) is not None:
             break
         time.sleep(0.35)
     return status(cfg, port=srv_port, plist_path=plist_path)

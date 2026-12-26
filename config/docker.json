@@ -1,0 +1,18 @@
+{
+  "paths": {
+    "data_dir": "/data",
+    "output_dir": "/data/outputs"
+  },
+  "server": {
+    "mode": "server",
+    "host": "0.0.0.0",
+    "port": 23341,
+    "auto_collect": true
+  },
+  "source": {
+    "host": "127.0.0.1",
+    "port": 23350,
+    "script": "/scripts/lx-source.js",
+    "quality": "320k"
+  }
+}

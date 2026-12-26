@@ -9,7 +9,7 @@
 ## 核心特性
 
 - **本地隐私优先**：所有播放行为、偏好权重、软/硬排除均存储在本地 SQLite，不上传任何服务器；Web 服务默认仅绑定 `127.0.0.1`。
-- **纯 Python 3.9+ 标准库零核心依赖**：核心引擎、HTTP/SSE 看板、采集器与 325 项单元测试均不依赖第三方包，`git clone` 即可直接运行。
+- **纯 Python 3.9+ 标准库零核心依赖**：核心引擎、HTTP/SSE 看板、采集器与 337 项单元测试均不依赖第三方包，`git clone` 即可直接运行。
 - **14 类细粒度行为学习 + 人性化跳过语义 + 收藏双通道**：
   - 实时经 SSE 识别完播、有效收听、浅收听、中途切走、快速跳过、单曲循环、回退重听、主动点播、显式喜欢/取消/不喜欢、加入歌单、曝光未播、长暂停放弃；内置静音、暂停、卡顿、空闲、音源报错（`source_error`）与断线噪音过滤。
   - **区分「翻歌/暂避」与「真正不喜欢」**：30 秒内连切翻歌（≥2 首）、`<3s` 极短闪过与切走前 20 秒内伴随 `source_error` 的故障跳走自动判中性（零负分、不计跳过）；用户曲库（`origin="library"`）或已有喜欢/加歌单/完播历史的曲目主动跳过仅进入 2 小时短期冷却、绝不扣长期负分或拉黑；库外曲单次/偶发跳过（1–2 次）仅短期冷却，跨不同会话（≥30 分钟）累计跳过 ≥3 次才进入温和 7 天软排除；显式「不喜欢」按钮立即硬排除并可随时撤销，看板支持一键「清空软排除」。
@@ -26,6 +26,30 @@
 - **实时零依赖 SSE Web 看板**：单页看板（`http://127.0.0.1:23340`）通过 `/api/stream` SSE 实时同步当前播放进度、统一推荐连播队列（含可折叠「推荐配方」预设/滑块条与本批新旧歌/陌生歌手/最高单歌手分布统计，第 1 首高亮标出「即将自动续播（下一首）」或「已预排进洛雪」，支持「设为下一首」/「跳过」/「立即播放」/「不想听」）、中文行为统计、音源健康度、可撤销排除列表与后台任务进度。
 - **macOS `launchd` 常驻守护**：`./lxrec service install` 一键安装登录自启后台服务；当仓库位于 `~/Desktop`、`~/Documents` 或 `~/Downloads` 等受 macOS TCC 保护目录时，自动同步轻量运行态至 `~/Library/Application Support/lxrec/`，且不覆盖已有在线数据。
 - **可复现离线评测**：自带固定种子受控基准与可选 Last.fm HetRec 2011 对照。在受控合成基准上，14 条预设验收标准中 **12 条通过**（三层融合 `P@10 = 0.7245` vs 最好单层协同 `0.5855`），**2 条未达标**（惊喜度 C3、单种子冷启动 C5），详见 [`outputs/eval_report.md`](outputs/eval_report.md) 与 [`docs/05_差距与后续优化.md`](docs/05_差距与后续优化.md)。
+
+---
+
+## 一体化网页音乐服务（server 模式，本机 2026-12-26 实测）
+
+不再需要洛雪桌面进程：一条命令起「无头音源解析 + lxrec 网页播放器 + 推荐队列 + Auto-DJ」：
+
+```bash
+./lxrec web          # 默认独立端口 23341、独立数据目录 data/server（不碰线上 23340 与 Application Support 在线库）
+# 浏览器打开（本机免令牌）：
+open http://127.0.0.1:23341
+# 手机/局域网访问（带持久化令牌；也可让 ./lxrec remote 打印终端二维码）：
+./lxrec remote --port 23341 --qr
+```
+
+- **默认与线上隔离**：`./lxrec web` 使用 `standalone.port=23341`、`standalone.data_dir=data/server`，首次启动把只读曲库快照（`runtime_catalog.json` 等）复制过去，事件库/偏好/队列/令牌全新隔离；线上 `com.lxrec.daemon`（`23340`、`lx` 模式）保持原样、无损重启约定不变。老洛雪模式仍是 `server.mode="lx"` 默认值，`./lxrec serve --mode server` 可手动用自定义配置跑 server 模式。
+- **无头音源解析（Node，独立进程）**：`src/lxrec/lx/source_host.mjs` 读取洛雪同款自定义音源脚本（默认 `~/Library/Application Support/lx-music-desktop/LxDatas/user_api.json` 第一个脚本，自动解压 `gz_`，也可在配置 `source.script` 指向 `.js`/`source.script_json` 指定文件），在 Node 中提供 `globalThis.lx` shim（`request/on/send/utils`），暴露内部 `GET /health`、`GET /search?source=kw&q=...`、`GET /resolve?...`（仅监听 `127.0.0.1:23350`）。`./lxrec web` 启动时自动拉起并记录日志 `data/server/source_host.log`。
+- **本机实测的可用源**：加载仓库机器现有的「非常刀」脚本后，**kw（酷我，经脚本内置溯音 `oiapi.net/api/Kuwo` 搜索/解析）实测可用**：搜索「晴天」返回周杰伦原曲，解析出 320k MP3 直链，经 lxrec `/api/player/audio` 代理 `Range bytes=0-2047` 返回 `206 Partial Content`（总长 10,792,943 字节）；Chrome headless 真实网页播放器实测能搜歌、播放、暂停/恢复、下一首、AutoDJ 预排并自然接播。脚本内其它平台（wy/tx/mg/kg/qs）对应的公共接口在本机测试时出现 404/502/521 或风控提示（`api.chksz.top` 404、`music-api.gdstudio.xyz` 521、`oiapi.net/api/QQ_Music` 404、`api.xcvts.cn` 502、汽水 H5 风控），自动跨源会跳过失败源；这些源未实际解析成功，需更换可用自定义脚本或在 `source.script` 指定本机可用的脚本。解析服务共享，不提供搜索的源通过搜索到的条目 ID 走 `musicUrl`。
+- **网页播放器**：看板新增「播放器」卡片：当前曲/歌手/进度实时刷新，播放/暂停、上一首、下一首、进度拖动、音量/静音，以及推荐队首的「立即播放 / 换一首 / 设为下一首 / 不喜欢」；另支持在卡片内直接搜歌并「▶ 播放 / + 稍后」。浏览器 `<audio>` 只请求同源 `/api/player/audio`（后端带 Referer/UA 转发、支持 Range），不暴露上游直链、避免跨域/防盗链。
+- **状态上报替代洛雪 SSE**：网页播放器每秒/事件（play/pause/seek/ended/error/loadedmetadata）向 `POST /api/player/state` 上报状态；后端 `WebCollector` 复用现有 `PlayTracker` 生成 `play_end`/收藏/错误等事件并驱动 Auto-DJ。实测 Auto-DJ 在当前曲稳定开播后把队首预排进后端待播队列（延迟解析 URL），自然播完自动解析并接播下一首，下一首稳定后再预排，循环生效；手动「下一首」在待播队列为空时回退到推荐队首立即播放。
+- **适配层开关**：`server.mode = "lx" | "server"`（`src/lxrec/adapters.py`：`LxAdapter` 保持原洛雪行为；`WebAdapter` 使用无头解析 + 网页播放器）。`lx` 模式默认不变，`./lxrec web` / `serve --mode server` 切到 server 模式；无头解析服务失败时错误不静默（搜索/播放/状态 API 返回明确错误，`/api/status`、`/api/player` 给出原因）。
+- **远程访问与令牌鉴权**：`server.host` 支持 `0.0.0.0`（`./lxrec web` 默认监听 `0.0.0.0:23341`，本机回环 `127.0.0.1` 免鉴权）。**任何非回环访问强制令牌**：支持 `?token=...`、`Authorization: Bearer <token>`、或首次带 `?token=` 打开 HTML 后种下的 `HttpOnly; SameSite=Lax` Cookie；无/错/已吊销/已禁用令牌返回 `401`。令牌持久化在数据目录 `remote_token`（0600）并绑定用户；`./lxrec remote --port 23341 --qr` 打印本机/局域网带令牌链接与纯标准库生成的终端二维码（已用 macOS Vision 解码验证）。本机实测 `http://192.168.3.200:23341/api/status` 无令牌 401、带令牌 200，HTML 带令牌 200 并种 Cookie，`/api/player/search`、`/api/player/play`、`/api/player/audio` Range 全部通过。**Tailscale 当前为 stopped（未替用户启动/改网络）**：本机实测未启用，因此 `./lxrec remote` 只显示「当前未启用」；若用户自行 `tailscale up`，再运行 `./lxrec remote --port 23341` 会打印 `http://<tailscale-ip>:23341/?token=...`（`tailscale status --json` BackendState=Running 时才列出）。
+- **多用户数据模型**：SQLite 新增 `users`、`tokens`、`user_state` 表，`events/settled_plays/pushes` 增加 `user_id`（旧库首次启动自动加列迁移，先备份 `<db>.pre-multiuser.bak`，历史数据归属 `default`；`state` 保留为 default 的兼容镜像，旧代码只读仍可读）；每个用户独立推荐配方、偏好/排除、收藏、Auto-DJ 开关参数、当前队列/待播/预排/ghost、播放器状态与令牌；解析服务共享。旧洛雪模式默认单用户 `default`，旧测试不回归。实测 `alice` 喜欢一首歌后 `bob` 的 `/api/preferences` 仍为 0 事件，`alice` 的令牌在非回环访问看不到 `bob` 的播放器/状态，吊销令牌/禁用用户后立即 401。CLI：`./lxrec users add <id>`、`users list`、`users token <id> [--label]`、`users tokens <id>`、`users revoke --token <t>`、`users disable|enable <id>`（默认连本机运行中服务的回环管理员接口，服务未启动时直接读写 DB）；也支持 `POST /api/users`（仅回环可用，非回环 403）。默认用户令牌来自 `./lxrec remote [--user <id>]`。
+- **Docker 化（本机写了 Dockerfile，未在远端部署）**：`Dockerfile` 基于 `node:24-bookworm-slim` + `python3`（核心零第三方 Python 依赖），`config/docker.json` 默认 `paths.data_dir=/data`、`server.host=0.0.0.0:23341`、`source.script=/scripts/lx-source.js`；运行时挂载数据卷 `/data` 与自定义音源脚本 `/scripts/lx-source.js` 即可。还差：实际 `docker build/run` 验证、HTTPS/TLS 反代（公网必须加）、自定义音源脚本分发/更新策略、以及多用户想开放外部时的反向代理与防火墙配置（用户人数/开放注册尚未定）。
 
 ---
 
@@ -79,13 +103,16 @@ cd lx-music-recommender
 
 | 命令 | 说明 |
 |---|---|
-| `python3 -m unittest discover -s tests` | 运行全部 325 项单元测试（纯标准库，实测约 37 秒） |
+| `python3 -m unittest discover -s tests` | 运行全部 337 项单元测试（纯标准库，实测约 41 秒） |
 | `./lxrec init [--force]` | 按固定种子生成受控合成基准到 `data/`（约 1.5 秒） |
 | `./lxrec probe` | 检查洛雪开放 API（`127.0.0.1:23330`）连通性 |
 | `./lxrec import-lx [--db PATH \| --backup FILE]` | WAL 安全只读导入洛雪本地曲库（或备份 JSON） |
 | `./lxrec discover [--offline]` | 通过公开元数据扩展中文发现新歌候选池 |
 | `./lxrec enrich-tags [--offline]` | 通过 MusicBrainz / Wikidata 补全艺人元数据与人声性别标签 |
-| `./lxrec serve [--demo] [--no-collect] [--port N]` | 启动本地 Web 看板与 API/SSE 服务（默认端口 `23340`） |
+| `./lxrec serve [--demo] [--no-collect] [--port N] [--mode lx\|server] [--host H]` | 启动本地 Web 看板与 API/SSE 服务（默认端口 `23340`，默认 `lx` 模式） |
+| `./lxrec web [--port 23341] [--no-autodj]` | 一键启动一体化网页音乐服务（server 模式：无头解析 + 网页播放器 + Auto-DJ，独立数据目录 `data/server`） |
+| `./lxrec remote [--port N] [--user U] [--qr]` | 打印本机/局域网/Tailscale 访问链接、令牌与终端二维码 |
+| `./lxrec users <list\|add\|token\|tokens\|revoke\|disable\|enable> ...` | 多用户与设备令牌管理（优先走运行中服务的回环管理员接口，未启动时读写本地库） |
 | `./lxrec service install \| status \| uninstall` | （macOS）管理 `launchd` 常驻后台服务 |
 | `./lxrec autodj on \| off \| status [--scope ...]` | 控制无感自动续播开关与查看下一首预告、最近已播歌手与同歌手滚动窗口 |
 | `./lxrec mix status \| preset <name> \| set [...]` | 查看或调整自定义推荐配方（新旧歌/同歌手上限/陌生歌手/探索比例） |
@@ -131,7 +158,7 @@ cd lx-music-recommender
 │   ├── web/                     # 零依赖实时 SSE 单页看板（HTML / CSS / JS）
 │   ├── server.py                # 本地 HTTP / SSE 服务、后台任务、音源健康路由与反馈闭环
 │   └── cli.py                   # 命令行入口（./lxrec）
-├── tests/                       # 325 项自包含单元测试
+├── tests/                       # 337 项自包含单元测试
 ├── outputs/                     # 受控离线评测报告（eval_report.md）、原始结果（results.json）与收敛曲线 SVG
 ├── tools/idle_watch.sh          # macOS 键鼠空闲外部噪音上报辅助脚本
 ├── tools/replay_queue_heads.py   # 真实事件库只读回放：连续队首与歌手分布（同歌手滚动窗口的复现 / 验证）

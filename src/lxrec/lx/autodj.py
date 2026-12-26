@@ -1266,7 +1266,7 @@ class AutoDJController:
                     self._active_prequeued_track = None
                     self._prequeued_for_play_id = None
             # 锁外写入 EV_DISLIKE（会触发 on_events 自动平滑顺延并尾部补齐）
-            self.app.ingest([explicit_event(EV_DISLIKE, tid, now, "default", "manual", "autodj_dislike", None)])
+            self.app.ingest([explicit_event(EV_DISLIKE, tid, now, getattr(self.app, "user_id", "default"), "manual", "autodj_dislike", None)])
             with self._lock:
                 self._refill_queue_locked(now)
                 nxt = self.next_up

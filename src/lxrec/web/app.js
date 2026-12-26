@@ -33,6 +33,13 @@ const state = {
   npSinger: "",
   sse: null,
   pollTimer: null,
+  player: null,
+  playerMode: "lx",
+  playerDragging: false,
+  volumeDragging: false,
+  playerSearchItems: [],
+  audioSrcPlayId: "",
+  playerHeartbeatBusy: false,
 };
 
 const api = async (method, path, body) => {
@@ -651,6 +658,7 @@ function applyQueueResponse(r) {
   }
 
   renderRecs();
+  updatePlayerQueueHead();
 }
 
 function renderRecs() {
@@ -1031,6 +1039,345 @@ async function clearSoftExclusions() {
   } catch (e) { showNote(e.message, "bad"); }
 }
 
+// ---------- 一体化播放器（server 网页播放器 / lx 远程控制） ----------
+function playerMsg(msg, level = "") {
+  const el = document.getElementById("player-msg");
+  if (!el) return;
+  el.className = `player-msg ${level}`;
+  el.textContent = msg || "";
+}
+
+function normVolumePct(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 65;
+  return Math.max(0, Math.min(100, n <= 1 ? Math.round(n * 100) : Math.round(n)));
+}
+
+function updatePlayerQueueHead() {
+  const el = document.getElementById("player-queue-head");
+  if (!el) return;
+  const head = state.recs && state.recs.length ? state.recs[0] : null;
+  el.textContent = head ? `${head.title}${head.singer ? " - " + head.singer : ""}` : "推荐队列为空";
+}
+
+function applyPlayer(data) {
+  if (!data) return;
+  state.player = data;
+  const mode = data.mode || state.playerMode || "lx";
+  state.playerMode = mode;
+  const isServer = mode === "server";
+  const running = Boolean(data.running);
+  const st = data.state || {};
+  const modePill = document.getElementById("player-mode-pill");
+  const pill = document.getElementById("player-pill");
+  if (modePill) {
+    modePill.className = "pill accent";
+    modePill.textContent = isServer ? "网页播放器 · 无头解析" : "洛雪桌面远程控制";
+  }
+  if (pill) {
+    if (isServer) {
+      const srcOk = !data.source_host || data.source_host.reachable;
+      pill.className = `pill ${srcOk ? "ok" : "warn"}`;
+      pill.textContent = srcOk ? "网页播放器已就绪" : "解析服务未就绪";
+    } else {
+      pill.className = `pill ${running ? "ok" : "bad"}`;
+      pill.textContent = running ? (st.status === "playing" ? "播放中" : (st.status === "paused" ? "已暂停" : "已连接")) : "洛雪未运行";
+    }
+  }
+  const titleEl = document.getElementById("player-title");
+  const singerEl = document.getElementById("player-singer");
+  if (titleEl) titleEl.textContent = st.name || (isServer ? "当前没有播放歌曲" : (running ? "当前没有播放歌曲" : "洛雪未运行"));
+  if (singerEl) singerEl.textContent = st.singer ? `— ${st.singer}` : (data.message && !running ? data.message : "");
+  const duration = Number(st.duration) || 0;
+  const progress = Number(st.progress) || 0;
+  state.playerDuration = duration;
+  state.playerProgress = progress;
+  const seek = document.getElementById("player-seek");
+  if (seek) {
+    seek.max = String(Math.max(duration, 0.1));
+    if (!state.playerDragging) seek.value = String(Math.max(0, Math.min(duration || 0.1, progress)));
+    seek.disabled = !isServer && !st.name && !running;
+  }
+  if (!state.playerDragging) {
+    document.getElementById("player-time").textContent = `${fmtTime(progress)} / ${fmtTime(duration)}`;
+  }
+  const playBtn = document.getElementById("player-play-btn");
+  if (playBtn) {
+    const playing = st.status === "playing";
+    playBtn.textContent = playing ? "⏸ 暂停" : "▶ 播放";
+    playBtn.disabled = false;
+  }
+  const volPct = normVolumePct(st.volume);
+  const volInput = document.getElementById("player-volume");
+  if (volInput && !state.volumeDragging) volInput.value = String(volPct);
+  document.getElementById("player-volume-label").textContent = `${volPct}%`;
+  document.getElementById("player-mute-btn").textContent = st.mute ? "🔇" : "🔊";
+  const qCount = (st.queue || []).length;
+  document.getElementById("player-queue-count").textContent = qCount ? `待播 ${qCount} 首` : "";
+  const launchBtn = document.getElementById("player-launch-btn");
+  if (launchBtn) {
+    const showLaunch = (!isServer && !running) || (isServer && data.source_host && !data.source_host.reachable);
+    launchBtn.style.display = showLaunch ? "" : "none";
+    launchBtn.textContent = isServer ? "启动解析服务" : "启动洛雪";
+  }
+  updatePlayerQueueHead();
+  if (isServer) syncAudioToState();
+}
+
+function syncAudioToState(forcePlay = false) {
+  if (state.playerMode !== "server") return;
+  const audio = document.getElementById("player-audio");
+  const st = (state.player && state.player.state) || {};
+  const playId = st.play_id || "";
+  if (!audio) return;
+  if (playId && playId !== state.audioSrcPlayId) {
+    state.audioSrcPlayId = playId;
+    audio.src = `/api/player/audio?v=${encodeURIComponent(playId)}`;
+    audio.load();
+  }
+  if (!playId) {
+    if (!audio.paused) audio.pause();
+    return;
+  }
+  const desiredVol = normVolumePct(st.volume) / 100;
+  if (!state.volumeDragging) audio.volume = Math.max(0, Math.min(1, desiredVol));
+  audio.muted = Boolean(st.mute);
+  if (st.status === "playing" && (audio.paused || forcePlay)) {
+    const p = audio.play();
+    if (p && p.catch) p.catch((e) => playerMsg(`浏览器阻止自动播放：${e.message}（点一下播放按钮即可）`, "warn"));
+  } else if (st.status === "paused" && !audio.paused) {
+    audio.pause();
+  }
+}
+
+async function loadPlayer() {
+  try {
+    const data = await api("GET", "/api/player");
+    applyPlayer(data);
+  } catch (e) {
+    playerMsg(`读取播放器失败：${e.message}`, "bad");
+  }
+}
+
+async function playerControl(action, value) {
+  try {
+    const payload = value === undefined ? { action } : { action, value };
+    const r = await api("POST", "/api/player/action", payload);
+    if (r.player) applyPlayer(r.player);
+    if (r.message) playerMsg(r.message, "ok");
+    if (r.action === "seek") playerMsg("已跳转进度", "ok");
+    if (r.action === "volume") playerMsg("已调整音量", "ok");
+    if (r.action === "mute") playerMsg(document.getElementById("player-mute-btn").textContent === "🔇" ? "已静音" : "已取消静音", "ok");
+    if (r.action === "play") playerMsg("▶ 播放", "ok");
+    if (r.action === "pause") playerMsg("⏸ 已暂停", "ok");
+    await loadStatus();
+  } catch (e) {
+    playerMsg(e.message, "bad");
+    await loadPlayer();
+  }
+}
+
+async function playerToggle() {
+  if (state.playerMode === "server") {
+    const audio = document.getElementById("player-audio");
+    if (!audio || !audio.src) { playerMsg("当前没有可播放的歌曲，请先从推荐队列或搜索中播放一首。", "warn"); return; }
+    if (audio.paused) {
+      try { await audio.play(); } catch (e) { playerMsg(`播放失败：${e.message}`, "bad"); }
+    } else {
+      audio.pause();
+    }
+    return;
+  }
+  const st = (state.player && state.player.state) || {};
+  await playerControl(st.status === "playing" ? "pause" : "play");
+}
+
+function previewPlayerSeek(val) {
+  state.playerDragging = true;
+  const dur = Number(state.playerDuration) || 0;
+  document.getElementById("player-time").textContent = `${fmtTime(val)} / ${fmtTime(dur)}`;
+}
+
+async function commitPlayerSeek(val) {
+  state.playerDragging = false;
+  const offset = Number(val) || 0;
+  if (state.playerMode === "server") {
+    const audio = document.getElementById("player-audio");
+    if (audio && audio.src) audio.currentTime = offset;
+  }
+  await playerControl("seek", offset);
+}
+
+function previewPlayerVolume(val) {
+  state.volumeDragging = true;
+  document.getElementById("player-volume-label").textContent = `${Math.round(Number(val) || 0)}%`;
+  if (state.playerMode === "server") {
+    const audio = document.getElementById("player-audio");
+    if (audio) audio.volume = Math.max(0, Math.min(1, Number(val) / 100));
+  }
+}
+
+async function commitPlayerVolume(val) {
+  state.volumeDragging = false;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(val) || 0)));
+  if (state.playerMode === "server") {
+    const audio = document.getElementById("player-audio");
+    if (audio) audio.volume = pct / 100;
+  }
+  await playerControl("volume", pct);
+}
+
+async function playerToggleMute() {
+  const st = (state.player && state.player.state) || {};
+  const nextMute = !(state.playerMode === "server"
+    ? Boolean(document.getElementById("player-audio").muted)
+    : Boolean(st.mute));
+  if (state.playerMode === "server") document.getElementById("player-audio").muted = nextMute;
+  await playerControl("mute", nextMute);
+}
+
+async function launchPlayerSource() {
+  playerMsg("正在尝试启动…", "warn");
+  try {
+    const r = await api("POST", "/api/player/launch", {});
+    playerMsg(r.message || "已尝试启动，请稍候…", r.ok === false ? "bad" : "ok");
+    setTimeout(loadPlayer, 2500);
+    setTimeout(loadPlayer, 6000);
+  } catch (e) { playerMsg(e.message, "bad"); }
+}
+
+async function playerQueueAction(kind) {
+  const head = state.recs && state.recs.length ? state.recs[0] : null;
+  if (!head) { playerMsg("推荐队列为空，请先刷新队列或切换推荐范围。", "warn"); return; }
+  try {
+    if (kind === "play") {
+      const r = await api("POST", "/api/push", {
+        items: [{ track_id: head.track_id, recommend_source: head.recommend_source, strategy_id: head.strategy_id, rank_position: head.rank }],
+        play_later: false,
+      });
+      const y = (r.results || [])[0] || {};
+      playerMsg(y.opened ? `已播放：《${head.title} - ${head.singer}》` : `播放失败：${y.error || "未知错误"}`, y.opened ? "ok" : "bad");
+    } else {
+      const map = { reroll: "reroll", next: "pin_next", dislike: "dislike" };
+      const action = map[kind] || kind;
+      const r = await api("POST", "/api/autodj/action", { action, track_id: head.track_id });
+      if (state.status) state.status.autodj = r;
+      hydrateViewFromAutoDJ(r);
+      renderAutoDJ(r);
+      playerMsg(r.last_action || "已更新推荐队列", "ok");
+      if (action === "dislike") await loadPrefs();
+    }
+    await Promise.all([syncQueueFromServer(true), loadStatus(), loadPlayer()]);
+  } catch (e) {
+    playerMsg(e.message, "bad");
+  }
+}
+
+function renderPlayerSearchItems() {
+  const el = document.getElementById("player-search-results");
+  if (!el) return;
+  if (!state.playerSearchItems.length) {
+    el.innerHTML = '<div class="muted">没有搜索结果</div>';
+    return;
+  }
+  el.innerHTML = state.playerSearchItems.map((x, i) => `
+    <div class="search-hit">
+      <div class="search-hit-main">
+        <div class="search-hit-title">${esc(x.name)}${x.singer ? ` <span class="muted">— ${esc(x.singer)}</span>` : ""}</div>
+        <div class="search-hit-sub">${esc(x.albumName || "")}${x.interval ? ` · ${esc(x.interval)}` : ""} · 音源 ${esc(x.source || "")}</div>
+      </div>
+      <div class="search-hit-ops">
+        <button class="sm primary" onclick="playerPlaySearch(${i}, false)" title="解析并立即播放">▶ 播放</button>
+        <button class="sm" onclick="playerPlaySearch(${i}, true)" title="加入待播队列末尾">+ 稍后</button>
+      </div>
+    </div>`).join("");
+}
+
+async function playerSearch() {
+  const qEl = document.getElementById("player-search-q");
+  const srcEl = document.getElementById("player-search-source");
+  const q = (qEl.value || "").trim();
+  if (!q) { playerMsg("请输入歌名或歌手再搜索。", "warn"); return; }
+  if (state.playerMode !== "server") { playerMsg("搜歌播放仅 server（一体化网页音乐服务）模式可用。", "warn"); return; }
+  playerMsg("正在搜索…", "");
+  try {
+    const params = new URLSearchParams({ q, limit: "15" });
+    if (srcEl.value) params.set("source", srcEl.value);
+    const r = await api("GET", `/api/player/search?${params.toString()}`);
+    state.playerSearchItems = r.items || [];
+    renderPlayerSearchItems();
+    playerMsg(`找到 ${state.playerSearchItems.length} 首（音源 ${r.source || srcEl.value || "自动"}）`, state.playerSearchItems.length ? "ok" : "warn");
+  } catch (e) {
+    state.playerSearchItems = [];
+    renderPlayerSearchItems();
+    playerMsg(e.message, "bad");
+  }
+}
+
+async function playerPlaySearch(idx, playLater) {
+  const item = state.playerSearchItems[idx];
+  if (!item) return;
+  playerMsg(playLater ? "正在加入待播队列…" : "正在解析并开始播放…", "");
+  try {
+    const r = await api("POST", "/api/player/play", { item, play_later: Boolean(playLater) });
+    if (r.player) applyPlayer(r.player);
+    playerMsg(playLater ? `已加入待播：《${item.name}》` : `已开始播放：《${item.name}》`, "ok");
+    await Promise.all([loadStatus(), loadPlayer()]);
+  } catch (e) {
+    playerMsg(e.message, "bad");
+  }
+}
+
+let playerHeartbeatBusy = false;
+async function sendPlayerState(eventName) {
+  if (state.playerMode !== "server" || playerHeartbeatBusy) return;
+  const audio = document.getElementById("player-audio");
+  if (!audio || !audio.src) return;
+  const st = (state.player && state.player.state) || {};
+  const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(st.duration || 0);
+  const body = {
+    event: eventName || "state",
+    status: audio.ended ? "stoped" : (audio.paused ? "paused" : "playing"),
+    progress: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+    duration: dur,
+    volume: Math.round((audio.volume || 0) * 100),
+    mute: Boolean(audio.muted),
+    playbackRate: audio.playbackRate || 1,
+    track_id: st.track_id || "",
+    name: st.name || "",
+    singer: st.singer || "",
+  };
+  if (eventName === "ended") { body.status = "playing"; body.progress = dur; }
+  playerHeartbeatBusy = true;
+  try {
+    const r = await api("POST", "/api/player/state", body);
+    if (r.player) applyPlayer(r.player);
+  } catch (_e) {
+    // 心跳失败不刷屏；下一轮轮询/用户操作会重新同步
+  } finally {
+    playerHeartbeatBusy = false;
+  }
+}
+
+function wirePlayerAudio() {
+  const audio = document.getElementById("player-audio");
+  if (!audio) return;
+  audio.addEventListener("play", () => sendPlayerState("play_start"));
+  audio.addEventListener("pause", () => { if (!audio.ended) sendPlayerState("pause"); });
+  audio.addEventListener("seeked", () => sendPlayerState("seek"));
+  audio.addEventListener("ended", () => sendPlayerState("ended"));
+  audio.addEventListener("error", () => { if (audio.src) { playerMsg("音频加载失败，正在等待 Auto-DJ / 下一首…", "bad"); sendPlayerState("error"); } });
+  audio.addEventListener("loadedmetadata", () => sendPlayerState("state"));
+  document.getElementById("player-search-q").addEventListener("keydown", (e) => { if (e.key === "Enter") playerSearch(); });
+  setInterval(() => {
+    if (state.playerMode !== "server") return;
+    const a = document.getElementById("player-audio");
+    if (!a || !a.src) return;
+    if (!a.paused || Math.floor(Date.now() / 1000) % 3 === 0) sendPlayerState("state");
+  }, 1000);
+  setInterval(loadPlayer, 1500);
+}
+
 // ---------- Status / Health / Jobs ----------
 function applyStatus(s) {
   const prevDj = state.status && state.status.autodj;
@@ -1039,9 +1386,16 @@ function applyStatus(s) {
   modePill.className = `pill ${s.mode === "demo" ? "warn" : "accent"}`;
   modePill.textContent = s.mode === "demo" ? "演示模式" : "真实模式";
 
+  state.playerMode = s.server_mode || s.player_mode || state.playerMode || "lx";
+  const isServerMode = state.playerMode === "server";
   const lxPill = document.getElementById("lx-pill");
   lxPill.className = `pill ${s.lx_open_api && s.lx_open_api.reachable ? "ok" : "bad"}`;
-  lxPill.innerHTML = `<span class="dot"></span>${s.lx_open_api && s.lx_open_api.reachable ? "洛雪已连" : "洛雪未连"}`;
+  lxPill.innerHTML = `<span class="dot"></span>${isServerMode
+    ? (s.lx_open_api && s.lx_open_api.reachable ? "解析已连" : "解析未连")
+    : (s.lx_open_api && s.lx_open_api.reachable ? "洛雪已连" : "洛雪未连")}`;
+  document.title = isServerMode ? "lxrec 音乐服务" : "lxrec 推荐看板";
+  const h1 = document.querySelector(".brand h1");
+  if (h1) h1.textContent = isServerMode ? "lxrec 一体化音乐服务" : "lxrec 推荐看板";
 
   const colPill = document.getElementById("collect-pill");
   colPill.className = `pill ${s.collecting ? "ok" : "warn"}`;
@@ -1248,8 +1602,13 @@ function stopPolling() {
 // ---------- Boot ----------
 document.getElementById("q").addEventListener("keydown", (e) => { if (e.key === "Enter") browseCatalog(); });
 (async () => {
+  // 带令牌链接打开后已经种下 HttpOnly Cookie，顺手把地址栏里的 token 去掉
+  if (location.search && new URLSearchParams(location.search).has("token") && window.history && history.replaceState) {
+    history.replaceState({}, "", location.pathname + location.hash);
+  }
   renderSeeds();
+  wirePlayerAudio();
   await loadStatus();
-  await Promise.all([loadPrefs(), browseCatalog(), syncQueueFromServer(true)]);
+  await Promise.all([loadPrefs(), browseCatalog(), syncQueueFromServer(true), loadPlayer()]);
   connectStream();
 })();

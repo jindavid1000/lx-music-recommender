@@ -19,6 +19,18 @@ from typing import Any, Dict, Iterator, Optional, Tuple
 FILTER = "status,name,singer,albumName,duration,progress,playbackRate,collect,volume,mute"
 
 
+class LXError(RuntimeError):
+    """洛雪开放 API 调用失败的基类。"""
+
+
+class LXUnavailableError(LXError):
+    """连不上洛雪（未启动 / 开放 API 未开启 / 超时）。"""
+
+
+class LXCommandError(LXError):
+    """洛雪在线但拒绝了命令（参数非法等，HTTP 非 200）。"""
+
+
 def _connection(host: str, port: int, timeout: float) -> http.client.HTTPConnection:
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
@@ -135,3 +147,100 @@ def wait_until_ready(host: str, port: int, attempts: int = 10, interval: float =
             return result
         time.sleep(interval)
     return result
+
+
+# ---------------------------------------------------------------------------
+# 控制命令（v2.12.7 源码核实：src/main/modules/openApi/index.ts）
+#   /play /pause /skip-next /skip-prev /seek?offset=秒 /volume?volume=0-100
+#   /mute?mute=true|false /collect /uncollect
+# 注意：没有搜索 / 按歌名点播 / 队列增删接口；点播与入队沿用 pusher 的 Scheme URL。
+# 成功时洛雪返回纯文本 "OK"（HTTP 200），失败返回 HTTP 400/401 与文本原因。
+# ---------------------------------------------------------------------------
+CONTROL_ROUTES = {
+    "play": "/play",
+    "pause": "/pause",
+    "next": "/skip-next",
+    "skip-next": "/skip-next",
+    "prev": "/skip-prev",
+    "skip-prev": "/skip-prev",
+    "seek": "/seek",
+    "volume": "/volume",
+    "mute": "/mute",
+    "collect": "/collect",
+    "uncollect": "/uncollect",
+}
+
+
+def _get_text(host: str, port: int, path: str, timeout: float = 5.0) -> Tuple[int, str]:
+    conn = _connection(host, port, timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", "replace")
+        return resp.status, body
+    except ConnectionRefusedError as exc:
+        raise LXUnavailableError(
+            f"洛雪未运行（连接 {host}:{port} 被拒绝）。请确认洛雪桌面版已启动，"
+            "且 设置 → 开放 API 已开启、端口一致（默认 23330）。"
+        ) from exc
+    except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        raise LXUnavailableError(
+            f"洛雪未运行或开放 API 无响应（{host}:{port}）：{type(exc).__name__}: {exc}"
+        ) from exc
+    finally:
+        conn.close()
+
+
+def command(host: str, port: int, action: str, timeout: float = 5.0, **params: Any) -> Dict[str, Any]:
+    """向洛雪开放 API 发送一条控制命令；失败抛 LXUnavailableError / LXCommandError，不静默。"""
+    key = str(action or "").strip().lower()
+    if key not in CONTROL_ROUTES:
+        raise ValueError(f"未知播放器命令：{action!r}（支持：{', '.join(sorted(CONTROL_ROUTES))}）")
+    path = CONTROL_ROUTES[key]
+    query: Dict[str, str] = {}
+    if key == "seek":
+        try:
+            offset = float(params.get("offset"))
+        except (TypeError, ValueError):
+            raise ValueError("seek 需要数值参数 offset（秒）")
+        if offset < 0:
+            raise ValueError("seek 的 offset 不能为负数")
+        query["offset"] = f"{offset:.3f}".rstrip("0").rstrip(".") or "0"
+    elif key == "volume":
+        try:
+            volume = int(params.get("volume"))
+        except (TypeError, ValueError):
+            raise ValueError("volume 需要 0–100 的整数")
+        if volume < 0 or volume > 100:
+            raise ValueError("volume 必须在 0–100 之间")
+        query["volume"] = str(volume)
+    elif key == "mute":
+        value = params.get("mute")
+        if isinstance(value, str):
+            value = value.strip().lower() in ("1", "true", "yes", "on")
+        query["mute"] = "true" if bool(value) else "false"
+    if query:
+        path += "?" + "&".join(f"{k}={v}" for k, v in query.items())
+    status, body = _get_text(host, port, path, timeout=timeout)
+    if status != 200:
+        raise LXCommandError(f"洛雪拒绝执行 {key}（HTTP {status}）：{body.strip() or '未知错误'}")
+    return {"ok": True, "action": key, "response": body.strip() or "OK"}
+
+
+def control_status(host: str, port: int, timeout: float = 2.0) -> Dict[str, Any]:
+    """一次性读取播放器状态并转换成前端/API 用的稳定结构；连不上时抛 LXUnavailableError。"""
+    raw = get_status(host, port, timeout=timeout)
+    if not isinstance(raw, dict):
+        raise LXUnavailableError(f"{host}:{port} 返回的不是洛雪状态 JSON")
+    return {
+        "status": str(raw.get("status") or "stoped"),
+        "name": str(raw.get("name") or ""),
+        "singer": str(raw.get("singer") or ""),
+        "albumName": str(raw.get("albumName") or ""),
+        "duration": float(raw.get("duration") or 0.0),
+        "progress": float(raw.get("progress") or 0.0),
+        "volume": (float(raw["volume"]) if raw.get("volume") is not None else None),
+        "mute": bool(raw.get("mute")),
+        "playbackRate": raw.get("playbackRate"),
+        "collect": bool(raw.get("collect")) if isinstance(raw.get("collect"), bool) else None,
+    }

@@ -43,6 +43,69 @@
     </div>
   </section>
 
+  <!-- 一体化播放器（server 模式在浏览器直接播放音频；lx 模式远程控制洛雪） -->
+  <section class="card player-card" id="player-card">
+    <div class="card-head">
+      <div class="player-head-left">
+        <h2>播放器</h2>
+        <span id="player-mode-pill" class="pill accent">检查中…</span>
+        <span id="player-pill" class="pill">等待播放器…</span>
+      </div>
+      <span id="player-queue-count" class="muted num"></span>
+    </div>
+    <div class="player-now">
+      <div class="player-title-row">
+        <span id="player-title" class="player-title">当前没有播放歌曲</span>
+        <span id="player-singer" class="player-singer"></span>
+      </div>
+      <div class="player-progress-row">
+        <input id="player-seek" type="range" min="0" max="100" step="0.1" value="0"
+               oninput="previewPlayerSeek(this.value)" onchange="commitPlayerSeek(this.value)" aria-label="播放进度">
+        <span id="player-time" class="np-time num">00:00 / 00:00</span>
+      </div>
+    </div>
+    <div class="player-controls">
+      <div class="player-transport">
+        <button id="player-prev-btn" class="sm" onclick="playerControl('prev')" title="上一首">⏮ 上一首</button>
+        <button id="player-play-btn" class="primary" onclick="playerToggle()" title="播放 / 暂停">▶ 播放</button>
+        <button id="player-next-btn" class="sm" onclick="playerControl('next')" title="下一首">下一首 ⏭</button>
+      </div>
+      <div class="player-volume">
+        <button id="player-mute-btn" class="sm" onclick="playerToggleMute()" title="静音">🔊</button>
+        <input id="player-volume" type="range" min="0" max="100" step="1" value="65"
+               oninput="previewPlayerVolume(this.value)" onchange="commitPlayerVolume(this.value)" aria-label="音量">
+        <span id="player-volume-label" class="num">65%</span>
+      </div>
+      <button id="player-launch-btn" class="sm" style="display:none" onclick="launchPlayerSource()">启动解析/洛雪</button>
+    </div>
+    <div class="player-queue-actions">
+      <span class="muted">推荐队首：</span>
+      <span id="player-queue-head" class="player-queue-head muted">加载中…</span>
+      <span class="player-q-btns">
+        <button class="sm primary" onclick="playerQueueAction('play')" title="立即播放推荐队首">立即播放</button>
+        <button class="sm" onclick="playerQueueAction('reroll')" title="换一首（跳过队首并顺延）">换一首</button>
+        <button class="sm" onclick="playerQueueAction('next')" title="设为下一首（置顶到 Auto-DJ 队首）">设为下一首</button>
+        <button class="sm danger" onclick="playerQueueAction('dislike')" title="不喜欢（硬排除并顺延）">不喜欢</button>
+      </span>
+    </div>
+    <div id="player-msg" class="player-msg"></div>
+    <div class="player-search" id="player-search">
+      <div class="player-search-bar">
+        <input id="player-search-q" type="text" placeholder="搜歌并直接播放（server 模式经无头音源解析；输入歌名/歌手）">
+        <select id="player-search-source" aria-label="搜歌音源">
+          <option value="">自动</option>
+          <option value="kw">酷我 kw</option>
+          <option value="wy">网易 wy</option>
+          <option value="mg">咪咕 mg</option>
+          <option value="qs">汽水 qs</option>
+        </select>
+        <button class="sm primary" onclick="playerSearch()">搜歌</button>
+      </div>
+      <div id="player-search-results" class="player-search-results"></div>
+    </div>
+    <audio id="player-audio" preload="metadata"></audio>
+  </section>
+
   <!-- 无感自动续播（Auto-DJ）状态条：与下方「推荐连播队列」共享同一份队首 -->
   <section class="card autodj-card" id="autodj-card">
     <div class="autodj-head">

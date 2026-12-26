@@ -216,6 +216,10 @@ class PlayTracker:
         self.stats["reconnects"] += 1
         return self._close(now, END_CRASH)
 
+    def settle(self, now: float, end_reason: Optional[str] = None) -> List[Dict[str, Any]]:
+        """显式结算当前播放实例（供 web 播放器在 ended 时以 END_ENDED 自然结束）。"""
+        return self._close(now, end_reason)
+
     def on_collect(self, collect: Any, now: float) -> List[Dict[str, Any]]:
         """SSE 的 collect 字段变化（收藏 / 取消收藏）一到就结算，不等下一次采样。
 

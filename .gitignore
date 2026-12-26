@@ -43,3 +43,8 @@ data/hetrec2011-lastfm-2k/
 # 导出日志与运行期产物（outputs/ 仅保留受控离线评测报告 eval_report.md、results.json 与曲线 SVG）
 outputs/*.jsonl
 outputs/*.log
+
+# 一体化 server 模式本机实验运行态（独立端口/数据目录，不进版本库）
+data/server/
+data/remote_token
+data/source_host.log

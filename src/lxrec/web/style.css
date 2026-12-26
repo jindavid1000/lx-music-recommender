@@ -357,3 +357,38 @@ button.pin-btn:hover { background: var(--accent-soft); }
   padding: 5px 0; border-bottom: 1px dashed var(--border); font-size: 12.5px;
 }
 .excl-row:last-child { border-bottom: none; }
+
+/* 一体化播放器控制区（server 模式网页音频 / lx 模式远程控制洛雪） */
+.player-card { margin-bottom: 14px; }
+.player-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.player-now { margin: 4px 0 8px; }
+.player-title-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.player-title { font-size: 18px; font-weight: 650; }
+.player-singer { color: var(--muted); font-size: 13.5px; }
+.player-progress-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.player-progress-row input[type=range] { flex: 1; accent-color: var(--accent); }
+.player-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.player-transport { display: flex; align-items: center; gap: 6px; }
+.player-transport #player-play-btn { min-width: 86px; }
+.player-volume { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.player-volume input[type=range] { width: 120px; accent-color: var(--accent); }
+.player-volume-label, .num { font-variant-numeric: tabular-nums; }
+.player-queue-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
+.player-queue-head { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.player-q-btns { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.player-msg { margin-top: 8px; font-size: 12.5px; min-height: 18px; color: var(--muted); }
+.player-msg.ok { color: var(--ok); }
+.player-msg.bad { color: var(--bad); }
+.player-msg.warn { color: var(--warn); }
+.player-search { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
+.player-search-bar { display: flex; gap: 6px; flex-wrap: wrap; }
+.player-search-bar input[type=text] { flex: 1; min-width: 180px; padding: 6px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--card-2); color: var(--text); }
+.player-search-bar select { padding: 5px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--card-2); color: var(--text); }
+.player-search-results { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow: auto; }
+.search-hit { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card-2); }
+.search-hit-main { flex: 1; min-width: 0; }
+.search-hit-title { font-weight: 600; }
+.search-hit-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-hit-ops { display: inline-flex; gap: 5px; }
+#player-audio { display: none; }
+@media (max-width: 780px) { .player-volume { margin-left: 0; } .player-volume input[type=range] { width: 100px; } }

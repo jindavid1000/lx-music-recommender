@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from .config import Config, PROJECT_ROOT
 from .lx.livecheck import SONG_A, SONG_B
+from . import remote
 
 
 def _cfg(args: argparse.Namespace) -> Config:
@@ -116,8 +117,230 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .server import serve
 
     cfg = _cfg(args).override("server.port", args.port)
+    if getattr(args, "mode", None):
+        cfg = cfg.override("server.mode", args.mode)
+    if getattr(args, "host", None):
+        cfg = cfg.override("server.host", args.host)
     collect = False if args.no_collect else (True if args.collect else None)
     serve(cfg, demo=args.demo, collect=collect)
+    return 0
+
+
+def cmd_standalone(args: argparse.Namespace) -> int:
+    """一体化网页音乐服务（server 模式）：拉起无头音源解析服务 + 网页播放器 + Auto-DJ，不依赖洛雪桌面。"""
+    import shutil
+    from pathlib import Path
+    from .server import serve
+
+    base_cfg = _cfg(args)
+    s = base_cfg.get("standalone", {}) or {}
+    orig_data_dir = base_cfg.path("paths.data_dir")
+    data_dir = args.data_dir or str(s.get("data_dir", "data/server"))
+    port = int(args.port or s.get("port", 23341))
+    host = str(args.host or s.get("host", "0.0.0.0"))
+    cfg = (base_cfg.override("server.mode", "server").override("server.host", host)
+           .override("server.port", port).override("paths.data_dir", data_dir))
+    if not args.no_autodj:
+        cfg = cfg.override("autodj.enabled", True)
+    data_path = cfg.path("paths.data_dir")
+    data_path.mkdir(parents=True, exist_ok=True)
+    if not (data_path / "runtime_catalog.json").exists():
+        candidates = []
+        if s.get("seed_from"):
+            candidates.append(Path(str(s.get("seed_from"))).expanduser())
+        candidates += [orig_data_dir, PROJECT_ROOT / "data"]
+        seeded = None
+        for cand in candidates:
+            if (cand / "runtime_catalog.json").exists():
+                seeded = cand
+                break
+        if seeded is not None:
+            for name in ("runtime_catalog.json", "runtime_embeddings.json", "artist_meta_cache.json",
+                         "discover_cache.json", "catalog.json", "embeddings.json"):
+                src = seeded / name
+                if src.exists() and not (data_path / name).exists():
+                    shutil.copy2(src, data_path / name)
+            print(f"已从 {seeded} 复制只读曲库快照到独立数据目录 {data_path}（事件库/偏好/队列全新隔离）")
+        else:
+            print(f"提示：独立数据目录 {data_path} 暂无曲库快照；可先运行 ./lxrec import-lx 或用 --data-dir 指向已有数据")
+    token = remote.ensure_token(cfg)
+    info = remote.access_urls(cfg, token=token, port=port)
+    print(f"一体化网页音乐服务（server 模式，独立端口 {port}，数据目录 {data_path}）")
+    print(f"  本机（免令牌）：{info['local']}")
+    for url in info["lan"]:
+        print(f"  局域网（需令牌）：{url}")
+    print(f"  令牌文件：{info['token_file']}；二维码：./lxrec remote --port {port} --qr")
+    print(f"  Auto-DJ：{'开（可在看板关闭）' if not args.no_autodj else '关'}")
+    serve(cfg, demo=False, collect=True)
+    return 0
+
+
+def _local_http_base(cfg: Config, port: Optional[int] = None) -> str:
+    host = remote.connect_host(str(cfg.get("server.host", "127.0.0.1")))
+    return f"http://{host}:{int(port or cfg.get('server.port', 23340))}"
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    """打印本机 / 局域网 / Tailscale 访问链接（局域网/Tailscale 带持久化令牌）与终端二维码。"""
+    import urllib.parse
+    import urllib.request
+    from pathlib import Path
+    from . import qr as qr_mod
+
+    cfg = _cfg(args)
+    port = int(args.port or cfg.get("server.port", 23340))
+    user_id = str(args.user or "default")
+    info: Optional[Dict[str, Any]] = None
+    cfg_eff = cfg.override("server.port", port)
+    try:
+        url = f"{_local_http_base(cfg, port)}/api/remote?user={urllib.parse.quote(user_id)}"
+        with urllib.request.urlopen(url, timeout=2.5) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+    except Exception:                                 # noqa: BLE001
+        info = None
+    if info is None:
+        # 服务未运行：只做只读查询，绝不为了打印链接去改动/迁移本地数据库（避免碰线上库造成 mtime 变化）
+        from .accounts import AccountStore
+        tok = None
+        if not args.no_db and Path(cfg_eff.path("paths.db_file")).exists():
+            acct = AccountStore(cfg_eff.path("paths.db_file"))
+            try:
+                if acct.get_user(user_id) is None:
+                    print(f"用户不存在：{user_id}", file=sys.stderr)
+                    return 2
+                toks = acct.list_tokens(user_id)
+                if toks:
+                    tok = str(toks[0]["token"])
+                elif user_id == "default":
+                    tok = remote.ensure_token(cfg_eff)
+                    acct.ensure_token_for(user_id, tok)
+                else:
+                    tok = acct.issue_token(user_id, label="remote")
+            finally:
+                acct.close()
+        if tok is None:
+            tok = remote.ensure_token(cfg_eff)
+        info = remote.access_urls(cfg_eff, token=tok, port=port)
+        info["user"] = user_id
+        info["from_db"] = True
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+    print(f"用户：{info.get('user') or user_id}")
+    print(f"本机（免令牌）：{info.get('local')}")
+    lan = info.get("lan") or []
+    if lan:
+        for u in lan:
+            print(f"局域网（需令牌）：{u}")
+    else:
+        print("局域网：当前配置未对局域网开放（server.host 需为 0.0.0.0 或具体局域网地址）")
+    ts = info.get("tailscale") or []
+    if ts:
+        for u in ts:
+            print(f"Tailscale（需令牌）：{u}")
+    else:
+        print(f"Tailscale：当前未启用；先 tailscale up，再运行 ./lxrec remote --port {port} 会打印 http://<tailscale-ip>:{port}/?token=...")
+    print(f"令牌：{info.get('token') or ''}")
+    print(f"令牌文件：{info.get('token_file') or ''}")
+    target = (lan[0] if lan else None)
+    if target and (args.qr or (sys.stdout.isatty() and not args.no_qr)):
+        print()
+        print(qr_mod.terminal_qr(target))
+    elif target and args.qr is False and not args.no_qr:
+        print("（加 --qr 可打印终端二维码；手机扫码即可打开带令牌链接）")
+    return 0
+
+
+def cmd_users(args: argparse.Namespace) -> int:
+    """简单账号管理：创建/列出/禁用用户，签发/吊销令牌（可多设备，一用户多令牌）。"""
+    import urllib.error
+    import urllib.request
+    from .accounts import AccountStore
+
+    cfg = _cfg(args)
+    port = int(getattr(args, "port", None) or cfg.get("server.port", 23340))
+    action = args.action
+    body: Dict[str, Any] = {"action": {"add": "create", "list": "list"}.get(action, action)}
+    if action in ("add", "disable", "enable", "token", "tokens"):
+        body["user_id"] = args.user_id or ""
+    if action == "add":
+        body["display_name"] = args.display or ""
+    if action == "token":
+        body["label"] = args.label or ""
+    if action == "revoke":
+        body["token"] = args.token or args.user_id or ""
+    online = False
+    data: Optional[Dict[str, Any]] = None
+    try:
+        base = _local_http_base(cfg, port)
+        if action == "list":
+            with urllib.request.urlopen(base + "/api/users", timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        else:
+            req = urllib.request.Request(base + "/api/users", method="POST",
+                                         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        online = True
+    except urllib.error.HTTPError as exc:
+        print(f"用户管理失败（HTTP {exc.code}）：{exc.read().decode('utf-8', 'replace')}", file=sys.stderr)
+        return 1
+    except Exception:                                 # noqa: BLE001
+        data = None
+    if data is None:
+        cfg_eff = cfg.override("server.port", port)
+        acct = AccountStore(cfg_eff.path("paths.db_file"))
+        try:
+            if action == "list":
+                data = {"users": acct.list_users()}
+            elif action == "add":
+                data = {"ok": True, "user": acct.create_user(args.user_id or "", args.display or "")}
+            elif action in ("disable", "enable"):
+                data = {"ok": True, "user": acct.set_disabled(args.user_id or "", action == "disable")}
+            elif action == "token":
+                data = {"ok": True, "token": acct.issue_token(args.user_id or "", label=args.label or ""),
+                        "user_id": args.user_id or ""}
+            elif action == "revoke":
+                data = {"ok": True, "revoked": acct.revoke_token(args.token or args.user_id or "")}
+            elif action == "tokens":
+                data = {"tokens": acct.list_tokens(args.user_id or None)}
+        except ValueError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 2
+        finally:
+            acct.close()
+    if args.json:
+        print(json.dumps({**data, "online": online}, ensure_ascii=False, indent=2))
+        return 0
+    if action == "list":
+        for u in data.get("users") or []:
+            print(f"{u.get('user_id')}\t{u.get('display_name') or ''}\t角色={u.get('role') or 'user'}\t"
+                  f"{'已禁用' if u.get('disabled') else '启用'}\t有效令牌={u.get('active_tokens', 0)}")
+        return 0
+    if action == "token":
+        tok = data.get("token") or ""
+        uid = data.get("user_id") or args.user_id or ""
+        print(f"已为用户 {uid} 签发令牌：{tok}")
+        print(f"查看链接：./lxrec remote --user {uid} --port {port}")
+        return 0
+    if action == "revoke":
+        print("✓ 令牌已吊销" if data.get("revoked") else "未找到该令牌（可能已吊销）")
+        return 0
+    if action == "tokens":
+        for tk in data.get("tokens") or []:
+            print(f"{tk.get('token')}\t用户={tk.get('user_id')}\t标签={tk.get('label') or ''}\t"
+                  f"{'已吊销' if tk.get('revoked') else '有效'}")
+        return 0
+    if action == "add":
+        u = data.get("user") or {}
+        print(f"✓ 已创建用户 {u.get('user_id')}（{u.get('display_name') or ''}）")
+        return 0
+    if action in ("disable", "enable"):
+        u = data.get("user") or {}
+        print(f"✓ 用户 {u.get('user_id')} 已{'禁用' if u.get('disabled') else '启用'}")
+        return 0
+    print(json.dumps(data, ensure_ascii=False))
     return 0
 
 
@@ -288,7 +511,7 @@ def cmd_autodj(args: argparse.Namespace) -> int:
     from .signals.store import EventStore
 
     cfg = _cfg(args)
-    host = str(cfg.get("server.host", "127.0.0.1"))
+    host = remote.connect_host(str(cfg.get("server.host", "127.0.0.1")))
     port = int(args.port or cfg.get("server.port", 23340))
     base_url = f"http://{host}:{port}/api/autodj"
     action = args.action
@@ -395,7 +618,7 @@ def cmd_mix(args: argparse.Namespace) -> int:
     from .signals.store import EventStore
 
     cfg = _cfg(args)
-    host = str(cfg.get("server.host", "127.0.0.1"))
+    host = remote.connect_host(str(cfg.get("server.host", "127.0.0.1")))
     port = int(args.port or cfg.get("server.port", 23340))
     base_url = f"http://{host}:{port}/api/mix"
 
@@ -620,10 +843,44 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("serve", help="启动本地看板与 API（真实模式默认自动开启行为采集与曲库监听）")
     p.add_argument("--port", type=int, default=23340)
+    p.add_argument("--host", help="监听地址（默认读 server.host；0.0.0.0 表示允许局域网，非回环访问强制令牌）")
+    p.add_argument("--mode", choices=("lx", "server"), help="播放器模式：lx=洛雪桌面（默认） / server=一体化网页播放器+无头解析")
     p.add_argument("--demo", action="store_true", help="用合成曲库演示")
     p.add_argument("--collect", action="store_true", help="显式开启行为采集（真实模式已默认开启）")
     p.add_argument("--no-collect", action="store_true", help="启动时不自动开始采集")
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("web", help="一键启动一体化网页音乐服务（server 模式：无头音源解析 + 网页播放器 + Auto-DJ，默认独立端口 23341）")
+    p.add_argument("--port", type=int, help="独立服务端口（默认 standalone.port=23341）")
+    p.add_argument("--host", help="监听地址（默认 standalone.host=0.0.0.0）")
+    p.add_argument("--data-dir", help="独立数据目录（默认 standalone.data_dir=data/server）")
+    p.add_argument("--no-autodj", action="store_true", help="启动时不默认开启 Auto-DJ")
+    p.set_defaults(func=cmd_standalone)
+    p_alias = sub.add_parser("standalone", help="同 web：一体化网页音乐服务（upstream 兼容名字）")
+    p_alias.add_argument("--port", type=int)
+    p_alias.add_argument("--host")
+    p_alias.add_argument("--data-dir")
+    p_alias.add_argument("--no-autodj", action="store_true")
+    p_alias.set_defaults(func=cmd_standalone)
+
+    p = sub.add_parser("remote", help="打印带令牌的访问链接（本机/局域网/Tailscale）与终端二维码")
+    p.add_argument("--user", default="default", help="查看哪个用户的访问链接（默认 default）")
+    p.add_argument("--port", type=int, help="服务端口（默认 server.port）")
+    p.add_argument("--qr", action="store_true", help="强制打印终端二维码")
+    p.add_argument("--no-qr", action="store_true", help="不打印二维码")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-db", action="store_true", help="服务未运行时不去读本地数据库")
+    p.set_defaults(func=cmd_remote)
+
+    p = sub.add_parser("users", help="多用户管理：创建/列出/禁用用户，签发/吊销令牌（支持一用户多设备令牌）")
+    p.add_argument("action", choices=("list", "add", "disable", "enable", "token", "revoke", "tokens"))
+    p.add_argument("user_id", nargs="?")
+    p.add_argument("--display", default="")
+    p.add_argument("--label", default="")
+    p.add_argument("--token", help="revoke 时指定令牌")
+    p.add_argument("--port", type=int)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_users)
 
     p = sub.add_parser("collect", help="只采集洛雪播放行为（写本地 SQLite）")
     p.add_argument("--host", help="洛雪开放 API 地址（默认 127.0.0.1）")

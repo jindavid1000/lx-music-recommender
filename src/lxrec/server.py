@@ -18,10 +18,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
+from . import remote
+from .accounts import AccountStore, DEFAULT_USER
+from .adapters import LxAdapter, WebAdapter
 from .catalog import Catalog, Track, normalize_key
 from .config import Config
 from .data import generator as G
-from .lx import openapi, pusher
+from .lx import openapi, pusher, source_host
+from .lx import launcher as lx_launcher
 from .lx.autodj import AutoDJController
 from .lx.library import find_lx_db, import_library, load_rows
 from .lx.watchers import IdleWatcher, LibrarySyncWatcher
@@ -42,7 +46,7 @@ from .signals.collector import Collector, PlayTracker
 from .signals.pipeline import SignalProcessor
 from .signals.rules import (END_ERROR, EV_DISLIKE, EV_IMPRESSION, EV_LIKE, EV_PLAYLIST_ADD, EV_PLAY_END,
                             EV_REVOKE_EXCLUSION, EV_SOURCE_ERROR, EV_UNLIKE, explicit_event)
-from .signals.store import EventStore
+from .signals.store import EventStore, ScopedStore
 from .web import INDEX_HTML, load_dashboard_html
 
 MAX_N = 50
@@ -59,11 +63,19 @@ def _log(msg: str) -> None:
 
 
 class App:
-    def __init__(self, cfg: Config, demo: bool = False):
+    def __init__(self, cfg: Config, demo: bool = False, user_id: str = DEFAULT_USER, _registry: Optional["App"] = None):
         t0 = time.time()
         self.cfg = cfg if demo else cfg.override("rec.tag_artist_fallback", True)   # 真实模式：同艺人当标签兜底
         cfg = self.cfg
         self.demo = demo
+        self.user_id = str(user_id or DEFAULT_USER)
+        self.mode = str(cfg.get("server.mode", "lx") or "lx").strip().lower()
+        if self.mode not in ("lx", "server"):
+            raise ValueError(f"server.mode 只能是 lx 或 server：{self.mode!r}")
+        self._registry_root = _registry
+        self._registry_lock = threading.RLock()
+        self._child_apps: Dict[str, "App"] = {}
+        self.accounts = _registry.accounts if _registry is not None else AccountStore(None if demo else cfg.path("paths.db_file"))
         self.lock = threading.RLock()               # 采集线程、后台任务线程与 HTTP 线程共享目录/偏好
         self._job_lock = threading.Lock()
         self._stream_cond = threading.Condition()
@@ -91,8 +103,9 @@ class App:
         else:
             self.engine = Engine.build(catalog, cfg, interactions)
         self._ensure_features()                  # 目录条目要有同维度特征向量，偏好与多样性去重才用得上
-        self.store = EventStore(None if demo else cfg.path("paths.db_file"))
-        self.processor = SignalProcessor(catalog, cfg, self.engine.audio.vectors, self.store)
+        self._raw_store = EventStore(None if demo else cfg.path("paths.db_file"))
+        self.store = ScopedStore(self._raw_store, self.user_id)
+        self.processor = SignalProcessor(catalog, cfg, self.engine.audio.vectors, self.store, user_id=self.user_id)
         # 精确播放失败记录与音源健康统计（均持久化在 EventStore.state）
         self.entry_failures: Dict[Tuple[str, str, str], float] = {}
         self.source_health: Dict[str, Dict[str, Any]] = {}
@@ -109,8 +122,8 @@ class App:
         self._radio_cond = threading.Condition()
         self._radio_outcome: Dict[str, str] = {}     # track_id → done / failed
         self._radio_thread: Optional[threading.Thread] = None
-        self.tracker = PlayTracker(cfg, resolver=self.resolve)
-        self.collector: Optional[Collector] = None
+        self.tracker = PlayTracker(cfg, resolver=self.resolve, user_id=self.user_id)
+        self.collector = None
         self.idle_watcher: Optional[IdleWatcher] = None
         self.sync_watcher: Optional[LibrarySyncWatcher] = None
         self.host = str(cfg.get("lx.openapi_host", "127.0.0.1"))
@@ -130,7 +143,90 @@ class App:
         self._listeners: List[Callable[[List[Dict[str, Any]]], None]] = [
             self._health_watch, self._retry_watch, self._radio_watch, self.autodj.on_events, self._notify_events
         ]
+        self._lx_launch_lock = threading.Lock()
+        self._lx_last_launch = 0.0
+        self.auto_launch_lx = bool(cfg.get("lx.auto_launch", True)) and not demo and self.mode == "lx" and _registry is None
+        self.adapter = LxAdapter(self) if self.mode == "lx" else WebAdapter(self)
         self.startup_seconds = round(time.time() - t0, 3)
+
+    # ---------- 多用户注册表 / 播放器适配 ----------
+    def app_for_user(self, user_id: str) -> "App":
+        uid = str(user_id or self.user_id)
+        root = self._registry_root or self
+        if uid == root.user_id:
+            return root
+        with root._registry_lock:
+            existing = root._child_apps.get(uid)
+            if existing is not None:
+                return existing
+            child = App(root.cfg, demo=root.demo, user_id=uid, _registry=root)
+            root._child_apps[uid] = child
+            if root.mode == "server":
+                try:
+                    child.set_collecting(True)
+                    child.autodj.ensure_queue()
+                    if child.autodj.enabled:
+                        child.autodj.start()
+                except Exception:                     # noqa: BLE001
+                    pass
+            return child
+
+    def close(self) -> None:
+        if self._registry_root is None:
+            for child in list(self._child_apps.values()):
+                try:
+                    child.stop_watchers()
+                    child.adapter.player = None
+                    child.store.close()
+                except Exception:                     # noqa: BLE001
+                    pass
+            try:
+                self.accounts.close()
+            except Exception:                         # noqa: BLE001
+                pass
+        try:
+            self.store.close()
+        except Exception:                             # noqa: BLE001
+            pass
+
+    def ensure_default_token(self) -> str:
+        """启动时确保持久化 remote_token 已绑定到默认用户 default（旧链接继续可用）。"""
+        token = remote.ensure_token(self.cfg)
+        self.accounts.ensure_token_for(self.user_id, token)
+        return token
+
+    def maybe_launch_lx(self, *, background: bool = True, force: bool = False) -> str:
+        """洛雪缺席时按项目既有约定（open -g -a lx-music-desktop --args -hidden）安全后台拉起。"""
+        if self.mode != "lx" or self.demo or not bool(self.cfg.get("lx.auto_launch", True)):
+            return ""
+        now = time.time()
+        cooldown = float(self.cfg.get("lx.launch_cooldown_seconds", 15.0))
+        with self._lx_launch_lock:
+            if not force and (now - self._lx_last_launch) < cooldown:
+                return "（刚刚已尝试后台启动洛雪，请稍候…）"
+            self._lx_last_launch = now
+        def _run() -> None:
+            ok = lx_launcher.launch_hidden()
+            if not ok:
+                _log("无法后台拉起洛雪（仅支持 macOS 桌面版；其它系统请手动启动）")
+        if background:
+            threading.Thread(target=_run, daemon=True, name="lxrec-launch-lx").start()
+            return "（已尝试后台启动洛雪，请稍候重试）"
+        _run()
+        return "（已尝试后台启动洛雪，请稍候重试）"
+
+    def player_state(self) -> Dict[str, Any]:
+        return self.adapter.player_state()
+
+    def player_control(self, action: str, value: Any = None) -> Dict[str, Any]:
+        res = self.adapter.command(action, value)
+        self.notify_stream()
+        if hasattr(self.adapter, "collector") and self.adapter.name == "server":
+            try:
+                self.autodj.wake()
+            except Exception:                         # noqa: BLE001
+                pass
+        return res
 
     # ---------- 推荐配方（MixProfile）持久化与同步 ----------
     def _default_mix(self) -> MixProfile:
@@ -636,7 +732,7 @@ class App:
                 "event_id": f"sync_like:{key}:{ep}",
                 "type": EV_LIKE,
                 "ts": now,
-                "user_id": "default",
+                "user_id": self.user_id,
                 "track_id": track.id,
                 "play_id": None,
                 "recommend_source": (push or {}).get("recommend_source", "manual"),
@@ -659,7 +755,7 @@ class App:
                     "event_id": f"sync_unlike:{key}:{ep}",
                     "type": EV_UNLIKE,
                     "ts": now,
-                    "user_id": "default",
+                    "user_id": self.user_id,
                     "track_id": track.id,
                     "play_id": None,
                     "recommend_source": "manual",
@@ -684,7 +780,7 @@ class App:
                     "event_id": f"sync_pl:{lid}:{key}:{ep}",
                     "type": EV_PLAYLIST_ADD,
                     "ts": now,
-                    "user_id": "default",
+                    "user_id": self.user_id,
                     "track_id": track.id,
                     "play_id": None,
                     "recommend_source": (push or {}).get("recommend_source", "manual"),
@@ -750,7 +846,7 @@ class App:
         tid = str(track_id or "")
         if not tid:
             raise ValueError("缺少 track_id")
-        ev = explicit_event(EV_REVOKE_EXCLUSION, tid, time.time(), "default", "manual", "dashboard_revoke", None)
+        ev = explicit_event(EV_REVOKE_EXCLUSION, tid, time.time(), self.user_id, "manual", "dashboard_revoke", None)
         self.ingest([ev])
 
     def revoke_soft_exclusions(self) -> int:
@@ -759,12 +855,14 @@ class App:
         with self.lock:
             ref_now = max(now, float(self.processor.pref.last_ts or 0.0))
             cleared = sum(1 for row in self.processor.pref.active_exclusions(ref_now) if not row["hard"])
-        ev = explicit_event(EV_REVOKE_EXCLUSION, "", ref_now, "default", "manual", "dashboard_revoke_soft", None)
+        ev = explicit_event(EV_REVOKE_EXCLUSION, "", ref_now, self.user_id, "manual", "dashboard_revoke_soft", None)
         ev["scope"] = "soft"
         self.ingest([ev])
         return cleared
 
     def ingest(self, events: List[Dict[str, Any]]) -> Dict[str, int]:
+        # 多用户隔离：无论调用方是否在事件里带了 user_id，都强制归属当前用户，避免跨用户写偏好
+        events = [{**ev, "user_id": self.user_id} if isinstance(ev, dict) else ev for ev in events]
         with self.lock:
             self._backfill_metadata(events)
             result = self.processor.ingest(events)
@@ -1244,7 +1342,7 @@ class App:
     def _record_impressions(self, rows: List[Dict[str, Any]]) -> None:
         """每次下发列表都是一次曝光；带来源 / 策略 / 排位，之后这首歌被播放时可以和曝光对上。"""
         now = time.time()
-        self.ingest([explicit_event(EV_IMPRESSION, row["track_id"], now, "default", row["recommend_source"],
+        self.ingest([explicit_event(EV_IMPRESSION, row["track_id"], now, self.user_id, row["recommend_source"],
                                     row["strategy_id"], row["rank"]) for row in rows])
 
     def push(self, items: List[Dict[str, Any]], dry_run: bool = False, play_later: bool = True,
@@ -1290,6 +1388,9 @@ class App:
                 for row, item, entry in zip(rows, items, chosen_entries):
                     if row["mode"] == "exact" and entry is not None:
                         self._exact_pushed[row["track_id"]] = (now, entry, dict(item))
+        if self.mode == "server":
+            return self.adapter.push_rows(rows, play_later=play_later, dry_run=dry_run,
+                                          force_search=force_search, relaxed_search=relaxed_search)
         return pusher.push(rows, limit=int(self.cfg.get("lx.push_limit", 10)), dry_run=dry_run,
                            play_later=play_later)
 
@@ -1511,12 +1612,16 @@ class App:
     def set_collecting(self, on: bool) -> bool:
         with self.lock:
             if on and self.collector is None:
-                self.collector = Collector(self.cfg, self.tracker, self.ingest, self.host, self.port,
-                                           on_state_change=self._on_collector_state)
-                self.collector.start()
+                self.collector = self.adapter.create_collector(
+                    self.cfg, self.tracker, self.ingest, self.host, self.port,
+                    on_state_change=self._on_collector_state)
+                self.adapter.attach_collector(self.collector)
+                if hasattr(self.collector, "start"):
+                    self.collector.start()
             elif not on and self.collector is not None:
                 col = self.collector
                 self.collector = None
+                self.adapter.attach_collector(None)
                 col.stop()
             active = self.collector is not None
         self.notify_stream()
@@ -1565,6 +1670,10 @@ class App:
         if self.collector is not None and self.collector.latest:
             with self.collector.lock:
                 raw = dict(self.collector.latest)
+        elif self.mode == "server":
+            raw = self.adapter.player.snapshot()
+            if not raw.get("name"):
+                raw = None
         elif lx_reachable and not self.demo:
             try:
                 raw = openapi.get_status(self.host, self.port, timeout=1.5)
@@ -1585,6 +1694,8 @@ class App:
             "collect": bool(raw.get("collect")),
             "mute": bool(raw.get("mute")),
             "volume": raw.get("volume"),
+            "playbackRate": raw.get("playbackRate"),
+            "play_id": raw.get("play_id"),
             "track_id": track.id if track else None,
         }
 
@@ -1613,12 +1724,14 @@ class App:
             return summary
 
     def status(self, probe_lx: bool = True) -> Dict[str, Any]:
-        if probe_lx:
-            ok, message = openapi.probe(self.host, self.port, timeout=2.0)
+        if self.mode == "server":
+            ok, message = self.adapter.probe()
+        elif probe_lx:
+            ok, message = self.adapter.probe()
         elif self.collector is not None and self.collector.last_read > 0:
             ok, message = True, "已通过 SSE 连接洛雪开放 API"
         else:
-            ok, message = openapi.probe(self.host, self.port, timeout=1.5)
+            ok, message = self.adapter.probe()
         with self.lock:
             history = self.processor.pref.events
             events = len(history)
@@ -1634,6 +1747,9 @@ class App:
             jobs = {k: {jk: jv for jk, jv in v.items() if jk != "result"} for k, v in self.jobs.items()}
         return {
             "mode": "demo" if self.demo else "real",
+            "server_mode": self.mode,
+            "player_mode": self.mode,
+            "user_id": self.user_id,
             "n_tracks": n_tracks,
             "n_events": events,
             "source_errors": source_errors,
@@ -1669,9 +1785,30 @@ class App:
         }
 
 
+class _AppDispatch:
+    """让现有 Handler 闭包里的 `app.xxx` 自动路由到当前请求所属用户的 App。"""
+
+    def __init__(self, root: App):
+        self._root = root
+        self._local = threading.local()
+
+    def set(self, target: App) -> None:
+        self._local.app = target
+
+    def current(self) -> App:
+        return getattr(self._local, "app", self._root)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.current(), name)
+
+
 def make_handler(app: App):
+    root_app = app
+    dispatch = _AppDispatch(root_app)
+    app = dispatch
+
     class Handler(BaseHTTPRequestHandler):
-        server_version = "lxrec/0.3"
+        server_version = "lxrec/0.4"
 
         def log_message(self, fmt, *args):           # 精简访问日志
             pass
@@ -1689,8 +1826,55 @@ def make_handler(app: App):
             self.send_header("Content-Length", str(len(raw)))
             if download:
                 self.send_header("Content-Disposition", f'attachment; filename="{download}"')
+            if getattr(self, "_auth_cookie", None):
+                self.send_header("Set-Cookie", self._auth_cookie)
             self.end_headers()
             self.wfile.write(raw)
+
+        def _unauthorized(self, url) -> None:
+            msg = "需要访问令牌：非回环访问必须携带 ?token=... 或 Authorization: Bearer <token>（本机回环免鉴权）"
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Bearer realm="lxrec"')
+            if url.path.startswith("/api/"):
+                raw = json.dumps({"error": msg}, ensure_ascii=False).encode("utf-8")
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+            else:
+                raw = ("401 " + msg).encode("utf-8")
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorize(self, url) -> Optional[Dict[str, str]]:
+            """解析当前请求的用户并设置 app dispatch；非回环无有效令牌返回 None 并已回 401。"""
+            query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            token = query.get("token") or ""
+            via_query = bool(token)
+            if not token:
+                auth = self.headers.get("Authorization", "")
+                if auth.lower().startswith("bearer "):
+                    token = auth[7:].strip()
+            if not token:
+                for part in self.headers.get("Cookie", "").split(";"):
+                    k, _, v = part.strip().partition("=")
+                    if k == remote.TOKEN_COOKIE and v:
+                        token = v.strip()
+                        break
+            peer = self.client_address[0]
+            loopback = remote.is_loopback(peer)
+            user = root_app.accounts.resolve_token(token) if token else None
+            if not loopback and user is None:
+                self._unauthorized(url)
+                return None
+            target = root_app.app_for_user(user["user_id"] if user else root_app.user_id)
+            dispatch.set(target)
+            self._auth_cookie = None
+            self._via_query = False
+            if via_query and user is not None:
+                self._via_query = True
+                self._auth_cookie = (f"{remote.TOKEN_COOKIE}={token}; Path=/; HttpOnly; "
+                                     "SameSite=Lax; Max-Age=2592000")
+            return query
 
         def _body(self) -> Dict[str, Any]:
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
@@ -1721,7 +1905,9 @@ def make_handler(app: App):
 
         def do_GET(self) -> None:
             url = urlparse(self.path)
-            query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            query = self._authorize(url)
+            if query is None:
+                return
             try:
                 if url.path in ("/", "/index.html"):
                     return self._send(200, load_dashboard_html(), "text/html; charset=utf-8")
@@ -1729,6 +1915,58 @@ def make_handler(app: App):
                     return self._handle_stream()
                 if url.path == "/api/status":
                     return self._send(200, app.status())
+                if url.path == "/api/player":
+                    return self._send(200, app.player_state())
+                if url.path == "/api/player/search":
+                    if app.mode != "server":
+                        raise ValueError("搜歌点播仅 server 模式支持（当前是 lx 桌面模式）")
+                    qtext = str(query.get("q") or "").strip()
+                    if not qtext:
+                        raise ValueError("缺少搜索关键词 q")
+                    src = str(query.get("source") or "").strip() or None
+                    limit = max(1, min(int(query.get("limit", 20) or 20), 30))
+                    try:
+                        res = source_host.search(app.cfg, qtext, source=src, limit=limit)
+                    except source_host.SourceHostError:
+                        ok_src, _msg = app.adapter.ensure_source()
+                        if not ok_src:
+                            raise
+                        res = source_host.search(app.cfg, qtext, source=src, limit=limit)
+                    items = [{
+                        "name": it.get("name"), "singer": it.get("singer"), "albumName": it.get("albumName"),
+                        "id": it.get("id"), "songmid": it.get("songmid"), "source": it.get("source"),
+                        "interval": it.get("interval"), "img": it.get("img"), "meta": it.get("meta") or {},
+                    } for it in (res.get("items") or [])]
+                    return self._send(200, {"ok": True, "source": res.get("source"), "items": items})
+                if url.path == "/api/player/audio":
+                    if app.mode != "server" or not hasattr(app.adapter, "player"):
+                        return self._send(404, {"error": "当前不是 server 网页播放器模式"})
+                    cur = app.adapter.player.current or {}
+                    from .audio_proxy import proxy_audio
+                    return proxy_audio(self, str(cur.get("url") or ""), self.headers.get("Range"),
+                                       str(cur.get("source") or ""))
+                if url.path == "/api/remote":
+                    if not remote.is_loopback(self.client_address[0]):
+                        return self._send(403, {"error": "访问链接/令牌只允许在本机回环查询"})
+                    uid = str(query.get("user") or app.user_id)
+                    if root_app.accounts.get_user(uid) is None:
+                        raise ValueError(f"用户不存在：{uid}")
+                    toks = root_app.accounts.list_tokens(uid)
+                    if toks:
+                        tok = str(toks[0]["token"])
+                    elif uid == root_app.user_id:
+                        tok = remote.ensure_token(root_app.cfg)
+                        root_app.accounts.ensure_token_for(uid, tok)
+                    else:
+                        tok = root_app.accounts.issue_token(uid, label="remote")
+                    info = remote.access_urls(root_app.cfg, token=tok, port=int(root_app.cfg.get("server.port", 23340)))
+                    info["user"] = uid
+                    info["users"] = root_app.accounts.list_users()
+                    return self._send(200, info)
+                if url.path == "/api/users":
+                    if not remote.is_loopback(self.client_address[0]):
+                        return self._send(403, {"error": "用户管理只允许本机回环访问"})
+                    return self._send(200, {"users": root_app.accounts.list_users()})
                 if url.path == "/api/autodj":
                     return self._send(200, app.autodj.status())
                 if url.path == "/api/mix":
@@ -1827,7 +2065,7 @@ def make_handler(app: App):
                         data = app.cfg.path("paths.events_export_file").read_bytes()
                     return self._send(200, data, "application/x-ndjson; charset=utf-8", "events_export.jsonl")
                 if url.path == "/api/lx-probe":
-                    return self._send(200, dict(zip(("reachable", "message"), openapi.probe(app.host, app.port))))
+                    return self._send(200, dict(zip(("reachable", "message"), app.adapter.probe())))
                 return self._send(404, {"error": f"未知路径 {url.path}"})
             except ValueError as exc:
                 return self._send(400, {"error": str(exc)})
@@ -1835,9 +2073,73 @@ def make_handler(app: App):
                 return self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
 
         def do_POST(self) -> None:
-            path = urlparse(self.path).path
+            url = urlparse(self.path)
+            path = url.path
+            if self._authorize(url) is None:
+                return
             try:
                 body = self._body()
+                if path == "/api/player/action":
+                    try:
+                        res = app.player_control(str(body.get("action") or ""), body.get("value"))
+                        return self._send(200, res)
+                    except openapi.LXUnavailableError as exc:
+                        return self._send(503, {"error": str(exc), "lx_running": False, "player": app.player_state()})
+                    except openapi.LXCommandError as exc:
+                        return self._send(502, {"error": str(exc), "lx_running": True, "player": app.player_state()})
+                    except source_host.SourceHostError as exc:
+                        return self._send(503, {"error": str(exc), "player": app.player_state()})
+                if path == "/api/player/state":
+                    if app.mode != "server":
+                        raise ValueError("状态上报只用于 server 网页播放器模式")
+                    res = app.adapter.report_client_state(body)
+                    return self._send(200, {"ok": True, "player": res})
+                if path == "/api/player/play":
+                    if app.mode != "server":
+                        raise ValueError("外部搜歌播放仅 server 模式支持")
+                    item = body.get("item") if isinstance(body.get("item"), dict) else body
+                    play_later = bool(body.get("play_later", False))
+                    try:
+                        st = app.adapter.play_external(item, play_later)
+                    except source_host.SourceHostError as exc:
+                        return self._send(503, {"error": str(exc)})
+                    if not play_later:
+                        # 用户主动搜歌点播：登记为主动点播，避免 Auto-DJ 误判为滑歌接管
+                        tr = app.catalog.lookup_key(str(item.get("name") or ""), str(item.get("singer") or ""))
+                        if tr is not None:
+                            app.autodj.on_track_played_now(tr.id)
+                    return self._send(200, {"ok": True, "player": app.player_state(), "state": st})
+                if path == "/api/player/launch":
+                    if app.mode == "server":
+                        ok_src, msg = app.adapter.ensure_source()
+                        return self._send(200 if ok_src else 503, {"ok": ok_src, "message": msg})
+                    if app.mode == "lx":
+                        note = app.maybe_launch_lx(background=True, force=True)
+                        return self._send(200, {"ok": True, "message": note or "已尝试后台启动洛雪"})
+                    return self._send(400, {"error": "不支持该模式"})
+                if path == "/api/users":
+                    if not remote.is_loopback(self.client_address[0]):
+                        return self._send(403, {"error": "用户管理只允许本机回环访问"})
+                    action = str(body.get("action") or "list")
+                    if action == "list":
+                        return self._send(200, {"users": root_app.accounts.list_users()})
+                    if action == "create":
+                        u = root_app.accounts.create_user(str(body.get("user_id") or ""),
+                                                          str(body.get("display_name") or ""))
+                        return self._send(200, {"ok": True, "user": u})
+                    if action in ("disable", "enable"):
+                        u = root_app.accounts.set_disabled(str(body.get("user_id") or ""), action == "disable")
+                        return self._send(200, {"ok": True, "user": u})
+                    if action == "token":
+                        tok = root_app.accounts.issue_token(str(body.get("user_id") or ""),
+                                                            label=str(body.get("label") or ""))
+                        return self._send(200, {"ok": True, "token": tok, "user_id": str(body.get("user_id") or "")})
+                    if action == "revoke":
+                        removed = root_app.accounts.revoke_token(str(body.get("token") or ""))
+                        return self._send(200, {"ok": True, "revoked": removed})
+                    if action == "tokens":
+                        return self._send(200, {"tokens": root_app.accounts.list_tokens(body.get("user_id") or None)})
+                    raise ValueError(f"未知用户管理动作：{action}")
                 if path == "/api/events":
                     events = [body] if isinstance(body.get("type"), str) else body.get("events")
                     if not isinstance(events, list):
@@ -1848,7 +2150,7 @@ def make_handler(app: App):
                     track_id = str(body.get("track_id") or "")
                     if etype is None or not app.catalog.get(track_id):
                         raise ValueError("type 须为 like/unlike/dislike/playlist_add，且 track_id 在目录中")
-                    app.ingest([explicit_event(etype, track_id, time.time(), "default", "manual", "dashboard", None)])
+                    app.ingest([explicit_event(etype, track_id, time.time(), app.user_id, "manual", "dashboard", None)])
                     return self._send(200, {"ok": True})
                 if path == "/api/revoke":
                     if str(body.get("scope") or "").strip().lower() == "soft":
@@ -1868,7 +2170,7 @@ def make_handler(app: App):
                     return self._send(200, {"external_noise": sorted(app.tracker.external_noise)})
                 if path == "/api/collect":
                     collecting = app.set_collecting(bool(body.get("on", True)))
-                    message = (openapi.probe(app.host, app.port)[1] if collecting
+                    message = (app.adapter.probe()[1] if collecting
                                else "采集已停止；当前播放按“用户停止”结算，不计负向。")
                     return self._send(200, {"collecting": collecting, "message": message})
                 if path == "/api/import":
@@ -1943,16 +2245,29 @@ def make_handler(app: App):
 
 def serve(cfg: Config, demo: bool = False, collect: Optional[bool] = None) -> None:
     app = App(cfg, demo)
+    if not demo:
+        app.ensure_default_token()
     auto_collect = (not demo and bool(cfg.get("server.auto_collect", True))) if collect is None else bool(collect)
+    if app.mode == "server":
+        ok_src, src_msg = app.adapter.ensure_source()
+        _log(f"无头音源解析服务{'已就绪' if ok_src else '未就绪'}：{src_msg}")
     if auto_collect:
+        if app.mode == "lx":
+            ok_lx, lx_msg = openapi.probe(app.host, app.port)
+            if not ok_lx and app.auto_launch_lx:
+                note = app.maybe_launch_lx(background=True, force=True)
+                _log(f"洛雪未运行：{lx_msg}{note}")
         started = app.set_collecting(True)
-        _log(f"采集{'已启动' if started else '未启动'}：{openapi.probe(app.host, app.port)[1]}")
+        _log(f"采集{'已启动' if started else '未启动'}：{app.adapter.probe()[1]}")
     app.start_watchers()
     host, port = str(cfg.get("server.host", "127.0.0.1")), int(cfg.get("server.port", 23340))
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
-    _log(f"看板：http://{host}:{port} （模式：{'演示' if demo else '真实'}；"
+    show_host = remote.connect_host(host)
+    _log(f"看板：http://{show_host}:{port} （模式：{'演示' if demo else '真实'} / {app.mode}；"
          f"曲库 {len(app.catalog)} 首；Auto-DJ={'开(' + app.autodj.scope + ')' if app.autodj.enabled else '关'}；"
          f"启动 {app.startup_seconds:.2f}s；Ctrl-C 退出）")
+    if not remote.is_loopback(host):
+        _log(f"已监听非回环地址 {host}:{port}：非回环访问强制令牌鉴权（`./lxrec remote` 打印带令牌链接/二维码）")
 
     def _handle_term(_signum, _frame):
         threading.Thread(target=httpd.shutdown, daemon=True).start()
@@ -1965,7 +2280,10 @@ def serve(cfg: Config, demo: bool = False, collect: Optional[bool] = None) -> No
     finally:
         app.stop_watchers()
         if app.collector is not None:
-            app.collector.stop()
+            try:
+                app.collector.stop()
+            except Exception:                         # noqa: BLE001
+                pass
         httpd.server_close()
-        app.store.close()
+        app.close()
         _log("服务已优雅退出")
