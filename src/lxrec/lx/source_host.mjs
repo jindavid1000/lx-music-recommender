@@ -34,9 +34,26 @@ function defaultScriptJson() {
   return path.join(home, 'Library', 'Application Support', 'lx-music-desktop', 'LxDatas', 'user_api.json')
 }
 
+function scriptMeta(script, fallbackName) {
+  const mName = script.match(/@name\s+([^\n*]+)/)
+  const mVer = script.match(/@version\s+([^\n*]+)/)
+  const mAuthor = script.match(/@author\s+([^\n*]+)/)
+  const mDesc = script.match(/@description\s+([^\n*]+)/)
+  return {
+    name: (mName && mName[1].trim()) || fallbackName,
+    version: (mVer && mVer[1].trim()) || 'file',
+    author: (mAuthor && mAuthor[1].trim()) || '',
+    description: (mDesc && mDesc[1].trim()) || '',
+  }
+}
+
 function loadScriptInfo() {
   if (SCRIPT_FILE) {
-    return { name: path.basename(SCRIPT_FILE), version: 'file', script: fs.readFileSync(SCRIPT_FILE, 'utf8') }
+    let script = fs.readFileSync(SCRIPT_FILE, 'utf8')
+    // 兼容洛雪导出的 gz_ 压缩脚本（deflate + base64）与普通 .js
+    if (script.startsWith('gz_')) script = zlib.inflateSync(Buffer.from(script.slice(3), 'base64')).toString('utf8')
+    const meta = scriptMeta(script, path.basename(SCRIPT_FILE))
+    return { ...meta, id: '', path: SCRIPT_FILE, script }
   }
   const jf = SCRIPT_JSON || defaultScriptJson()
   if (!fs.existsSync(jf)) throw new Error(`找不到自定义音源脚本配置：${jf}`)
@@ -55,11 +72,36 @@ const EVENT_NAMES = { request: 'request', inited: 'inited', updateAlert: 'update
 const lens = { request: null, inited: null }
 const hostState = { sources: {}, inited: false, name: '', version: '', scriptInfo: null }
 
-function lxRequest(url, opts = {}, callback) {
+const TEMPLATE_SOURCE_HOSTS = /^(musicapi\.haitangw\.net|music\.haitangw\.cc|music\.nxinxz\.com|175\.27\.166\.236)$/i
+
+function probeAudioUrl(url, referer, callback) {
   let u
-  try { u = new URL(url) } catch (e) { callback(e, null, null); return () => {} }
+  try { u = new URL(url) } catch (e) { callback(false, 0); return }
+  if (!/^https?:$/.test(u.protocol)) { callback(false, 0); return }
   const lib = u.protocol === 'https:' ? https : http
-  const method = String(opts.method || 'GET').toUpperCase()
+  let finished = false
+  const finish = (ok, status) => { if (!finished) { finished = true; callback(ok, status) } }
+  const req = lib.request(u, {
+    method: 'GET',
+    timeout: 8000,
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+      'Referer': referer || 'https://www.kuwo.cn/',
+      'Range': 'bytes=0-0',
+    },
+  }, res => {
+    const st = res.statusCode || 0
+    res.destroy()
+    req.destroy()
+    finish(st >= 200 && st < 300, st)
+  })
+  req.on('timeout', () => { req.destroy(); finish(false, 0) })
+  req.on('error', () => finish(false, 0))
+  req.end()
+}
+
+function lxRequest(url, opts = {}, callback) {
+  let method = String(opts.method || 'GET').toUpperCase()
   const headers = { ...(opts.headers || {}) }
   let body = null
   if (opts.form) {
@@ -71,24 +113,83 @@ function lxRequest(url, opts = {}, callback) {
   }
   if (!headers['User-Agent']) headers['User-Agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
   const timeout = typeof opts.timeout === 'number' && opts.timeout > 0 ? Math.min(opts.timeout, 60000) : 60000
-  const req = lib.request(u, { method, headers, timeout }, res => {
-    const chunks = []
-    res.on('data', c => chunks.push(c))
-    res.on('end', () => {
-      const raw = Buffer.concat(chunks)
-      const text = raw.toString('utf8')
-      let parsed = text
-      try { parsed = JSON.parse(text) } catch {}
-      const resp = { statusCode: res.statusCode, statusMessage: res.statusMessage, headers: res.headers,
-                     bytes: raw.length, raw, body: parsed }
-      try { callback.call(null, null, resp, parsed) } catch (e) { console.error('[source-host] callback error:', e && e.message) }
+  let called = false
+  let currentReq = null
+  const done = (err, resp, payload) => {
+    if (called) return
+    called = true
+    try { callback.call(null, err, resp, payload) } catch (e) { console.error('[source-host] callback error:', e && e.message) }
+  }
+  const requestUrl = String(url)
+  const run = (curUrl, redirectsLeft) => {
+    let u
+    try { u = new URL(curUrl) } catch (e) { done(e, null, null); return }
+    const lib = u.protocol === 'https:' ? https : http
+    const req = lib.request(u, { method, headers, timeout }, res => {
+      const st = res.statusCode || 0
+      const ct = String(res.headers['content-type'] || '')
+      const isTemplate = TEMPLATE_SOURCE_HOSTS.test(u.hostname)
+      // 兼容：FeiChangDao 的长青/念心模板接口会 302 到音频 CDN 或直接返回 audio/*。
+      // 直接把模板 URL 作为解析结果回传，后续由 lxrec /api/player/audio 代理跟随并带 Range 转发。
+      if (isTemplate && ((st >= 300 && st < 400 && res.headers.location) || /^audio\//i.test(ct))) {
+        const meta = { statusCode: st, statusMessage: res.statusMessage, headers: res.headers, bytes: 0,
+                       raw: Buffer.alloc(0), body: { url: String(curUrl) } }
+        res.destroy()
+        done(null, meta, { url: String(curUrl) })
+        return
+      }
+      if ([301, 302, 303, 307, 308].includes(st) && res.headers.location && redirectsLeft > 0) {
+        res.resume()
+        const next = new URL(res.headers.location, curUrl).toString()
+        if (st === 303) method = 'GET'
+        run(next, redirectsLeft - 1)
+        return
+      }
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks)
+        const text = raw.toString('utf8')
+        let parsed = text
+        try { parsed = JSON.parse(text) } catch {}
+        // 兼容：溯音 163 接口已把单曲字段收进 data.items[0]，而 FeiChangDao 脚本仍按旧备选结构读 data.url
+        if (parsed && typeof parsed === 'object' && /oiapi\.net\/api\/Music_163(?:[?#]|$)/i.test(requestUrl) &&
+            parsed.data && typeof parsed.data === 'object' && Array.isArray(parsed.data.items) &&
+            parsed.data.items.length > 0 && parsed.data.url === undefined) {
+          parsed.data = { ...parsed.data, ...parsed.data.items[0] }
+        }
+        const resp = { statusCode: st, statusMessage: res.statusMessage, headers: res.headers,
+                       bytes: raw.length, raw, body: parsed }
+        // 兼容：溯音 163 会返回已过期的缓存直链（403）；探活失败时抛错，让脚本/跨源回退继续
+        if (parsed && typeof parsed === 'object' && /oiapi\.net\/api\/Music_163(?:[?#]|$)/i.test(requestUrl) &&
+            parsed.data && typeof parsed.data.url === 'string' && /^https?:\/\//.test(parsed.data.url)) {
+          probeAudioUrl(parsed.data.url, 'https://music.163.com/', (ok, status) => {
+            if (ok) done(null, resp, parsed)
+            else done(new Error(`Audio URL expired or unreachable (HTTP ${status})`), resp, parsed)
+          })
+          return
+        }
+        // 兼容：溯音酷我接口会返回已过期（410 Gone）的缓存直链；探活失败时抛错，让脚本回退到长青/念心模板
+        if (parsed && typeof parsed === 'object' && /oiapi\.net\/api\/Kuwo(?:[?#]|$)/i.test(requestUrl) &&
+            /[?&]br=/.test(requestUrl) &&        // 仅 musicUrl 请求（搜索请求带 msg/n，不需要校验音频直链）
+            parsed.data && typeof parsed.data.url === 'string' && /^https?:\/\//.test(parsed.data.url)) {
+          probeAudioUrl(parsed.data.url, 'https://www.kuwo.cn/', (ok, status) => {
+            if (ok) done(null, resp, parsed)
+            else done(new Error(`Audio URL expired or unreachable (HTTP ${status})`), resp, parsed)
+          })
+          return
+        }
+        done(null, resp, parsed)
+      })
     })
-  })
-  req.on('timeout', () => req.destroy(new Error('request timeout')))
-  req.on('error', err => { try { callback(err, null, null) } catch {} })
-  if (body !== null) req.write(body)
-  req.end()
-  return () => { try { req.destroy() } catch {} }
+    currentReq = req
+    req.on('timeout', () => req.destroy(new Error('request timeout')))
+    req.on('error', err => done(err, null, null))
+    if (body !== null && method !== 'GET' && method !== 'HEAD') req.write(body)
+    req.end()
+  }
+  run(requestUrl, 5)
+  return () => { if (currentReq) { try { currentReq.destroy() } catch {} } }
 }
 
 const lx = {
@@ -200,7 +301,7 @@ function matchItem(items, name, singer) {
     }
     return it
   }
-  return items[0] || null
+  return null                       // 找不到同名/同歌手条目宁可报错，也不要跨源播成另一首歌
 }
 
 async function callSearch(source, keyword, limit) {
@@ -223,7 +324,7 @@ async function resolveForSource(source, { name, singer, albumName, id, meta, qua
   if (!mi.meta || typeof mi.meta !== 'object') mi.meta = {}
   if (mi.id && !mi.songmid) mi.songmid = mi.id
   // 有 ID 直接解析；失败或没 ID 时用搜索兜底（自定义音源支持 search 时）
-  if (mi.id || mi.meta) {
+  if (mi.id || (mi.meta && Object.keys(mi.meta).length > 0)) {
     try {
       const url = await callMusicUrl(source, mi, quality)
       return { url, item: item || normalizeItem(mi, source) }
@@ -243,20 +344,36 @@ async function resolveForSource(source, { name, singer, albumName, id, meta, qua
 }
 
 async function resolveAny(opts) {
-  const sources = SOURCE_PRIORITY.filter(s => hasAction(s, 'musicUrl'))
+  const all = SOURCE_PRIORITY.filter(s => hasAction(s, 'musicUrl'))
+  const preferred = opts.preferred || ''
+  const order = preferred ? [preferred, ...all.filter(s => s !== preferred)] : all
   const errors = []
-  for (const source of sources) {
-    if (opts.preferred && opts.preferred !== source) continue
-    if (!opts.preferred && !hasAction(source, 'search') && !opts.id && !opts.meta) continue
+  for (const source of order) {
+    const isPreferred = source === preferred || (!preferred && false)
+    // 指定源优先用调用方给的 ID/meta/item 直解析；降级到其它源时只用该源自己的搜索能力，避免拿别家 ID 乱查
+    const canDirect = isPreferred && Boolean(opts.id || opts.item || (opts.meta && Object.keys(opts.meta).length))
+    if (!canDirect && !hasAction(source, 'search')) {
+      errors.push(`${source}: 不支持搜索且缺少 ID`)
+      continue
+    }
     try {
-      if (!hasAction(source, 'search') && !(opts.preferred === source && (opts.id || opts.meta))) continue
-      const r = await resolveForSource(source, { ...opts, item: opts.preferred === source ? opts.item : undefined })
-      return { ...r, source }
+      let r
+      if (canDirect) {
+        r = await resolveForSource(source, { ...opts, item: opts.item })
+      } else {
+        r = await resolveForSource(source, {
+          name: opts.name, singer: opts.singer, albumName: opts.albumName,
+          quality: opts.quality, id: '', meta: {}, item: null,
+        })
+      }
+      return { ...r, source, attempts: errors }
     } catch (e) {
       errors.push(`${source}: ${classifyError(e)}`)
     }
   }
-  throw new Error(errors.length ? errors.join('; ') : '没有可用音源')
+  const err = new Error(errors.length ? errors.join('; ') : '没有可用音源')
+  err.attempts = errors
+  throw err
 }
 
 function sendJson(res, code, obj) {
@@ -271,22 +388,29 @@ async function handle(req, res) {
   try {
     if (url.pathname === '/health') {
       return sendJson(res, 200, { ok: true, port: PORT, script: hostState.name, version: hostState.version,
+                                  script_path: hostState.scriptInfo && hostState.scriptInfo.path || '',
                                   inited: hostState.inited, sources: hostState.sources })
     }
     if (url.pathname === '/search') {
       const keyword = String(q.q || q.keyword || '').trim()
       if (!keyword) return sendJson(res, 400, { ok: false, error: '缺少搜索关键词 q' })
       const limit = Math.max(1, Math.min(parseInt(q.limit || '20', 10) || 20, 30))
-      if (q.source) {
-        const items = await callSearch(q.source, keyword, limit)
-        return sendJson(res, 200, { ok: true, source: q.source, items })
-      }
+      const requested = String(q.source || '').trim()
+      const order = requested
+        ? [requested, ...SOURCE_PRIORITY.filter(s => s !== requested)]
+        : SOURCE_PRIORITY
       const errors = []
-      for (const source of SOURCE_PRIORITY) {
-        if (!hasAction(source, 'search')) continue
+      for (const source of order) {
+        if (!hasAction(source, 'search')) {
+          if (source === requested) errors.push(`${source}: 不支持搜索`)
+          continue
+        }
         try {
           const items = await callSearch(source, keyword, limit)
-          if (items.length) return sendJson(res, 200, { ok: true, source, items, errors })
+          if (items.length) {
+            return sendJson(res, 200, { ok: true, source, requested_source: requested || '', items,
+                                        fallback: Boolean(requested && requested !== source), errors })
+          }
           errors.push(`${source}: 无结果`)
         } catch (e) { errors.push(`${source}: ${classifyError(e)}`) }
       }
@@ -306,14 +430,16 @@ async function handle(req, res) {
         return sendJson(res, 400, { ok: false, error: `音源 ${opts.preferred} 不支持 musicUrl` })
       }
       const out = await resolveAny(opts)
-      return sendJson(res, 200, { ok: true, url: out.url, source: out.source, item: out.item })
+      return sendJson(res, 200, { ok: true, url: out.url, source: out.source, item: out.item,
+                                  requested_source: opts.preferred || '', fallback: Boolean(opts.preferred && opts.preferred !== out.source),
+                                  attempts: out.attempts || [] })
     }
     if (url.pathname === '/sources') {
       return sendJson(res, 200, { ok: true, sources: hostState.sources, priority: SOURCE_PRIORITY })
     }
     return sendJson(res, 404, { ok: false, error: 'not found' })
   } catch (e) {
-    return sendJson(res, 500, { ok: false, error: classifyError(e) })
+    return sendJson(res, 500, { ok: false, error: classifyError(e), attempts: e && e.attempts || [] })
   }
 }
 

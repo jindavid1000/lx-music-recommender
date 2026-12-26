@@ -1,6 +1,7 @@
 # lxrec 一体化网页音乐服务（server 模式）镜像
 # 说明：无头音源解析主机（Node，单文件无第三方依赖）+ lxrec 后端（Python 3 标准库）
-# 自定义音源脚本不随仓库分发，运行容器时把洛雪同款脚本挂载到 /scripts/lx-source.js
+# 自定义音源脚本不随仓库分发：默认运行时从 FeiChangDao URL 下载并缓存到 /data/source_cache/；
+# 也可挂载本地脚本到 /scripts/lx-source.js 并在配置中设置 source.script 覆盖
 FROM node:24-bookworm-slim
 
 RUN apt-get update \

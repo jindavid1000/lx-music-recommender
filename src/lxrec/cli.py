@@ -121,9 +121,28 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cfg = cfg.override("server.mode", args.mode)
     if getattr(args, "host", None):
         cfg = cfg.override("server.host", args.host)
+    cfg = _apply_source_overrides(cfg, args)
     collect = False if args.no_collect else (True if args.collect else None)
     serve(cfg, demo=args.demo, collect=collect)
     return 0
+
+
+def _apply_source_overrides(cfg: Config, args: argparse.Namespace) -> Config:
+    """`--script-url` / `--script` / `--refresh-script` 覆盖音源脚本来源（web / serve 共用）。"""
+    surl = getattr(args, "script_url", None)
+    spath = getattr(args, "script", None)
+    if spath:
+        cfg = cfg.override("source.script", spath).override("source.script_url", "")
+    elif surl is not None:
+        cfg = cfg.override("source.script_url", surl).override("source.script", "")
+    if getattr(args, "refresh_script", False) and str(cfg.get("source.script_url", "") or "").strip():
+        from .lx import source_host
+        try:
+            got = source_host.fetch_script(cfg, force=True)
+            print(f"✓ 已下载并刷新音源脚本缓存：{got}")
+        except source_host.SourceHostError as exc:
+            print(f"⚠ 刷新音源脚本失败（将尝试使用旧缓存/回退）：{exc}")
+    return cfg
 
 
 def cmd_standalone(args: argparse.Namespace) -> int:
@@ -142,6 +161,7 @@ def cmd_standalone(args: argparse.Namespace) -> int:
            .override("server.port", port).override("paths.data_dir", data_dir))
     if not args.no_autodj:
         cfg = cfg.override("autodj.enabled", True)
+    cfg = _apply_source_overrides(cfg, args)
     data_path = cfg.path("paths.data_dir")
     data_path.mkdir(parents=True, exist_ok=True)
     if not (data_path / "runtime_catalog.json").exists():
@@ -845,6 +865,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=23340)
     p.add_argument("--host", help="监听地址（默认读 server.host；0.0.0.0 表示允许局域网，非回环访问强制令牌）")
     p.add_argument("--mode", choices=("lx", "server"), help="播放器模式：lx=洛雪桌面（默认） / server=一体化网页播放器+无头解析")
+    p.add_argument("--script-url", help="音源脚本 URL（覆盖 source.script_url；默认 FeiChangDao URL，会缓存到本地）")
+    p.add_argument("--script", help="本地音源脚本路径（覆盖 script-url；支持普通 js 与 gz_ 压缩脚本）")
+    p.add_argument("--refresh-script", action="store_true", help="启动前强制重新下载音源脚本缓存")
     p.add_argument("--demo", action="store_true", help="用合成曲库演示")
     p.add_argument("--collect", action="store_true", help="显式开启行为采集（真实模式已默认开启）")
     p.add_argument("--no-collect", action="store_true", help="启动时不自动开始采集")
@@ -855,12 +878,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", help="监听地址（默认 standalone.host=0.0.0.0）")
     p.add_argument("--data-dir", help="独立数据目录（默认 standalone.data_dir=data/server）")
     p.add_argument("--no-autodj", action="store_true", help="启动时不默认开启 Auto-DJ")
+    p.add_argument("--script-url", help="音源脚本 URL（覆盖 source.script_url；默认 FeiChangDao URL，会缓存到本地）")
+    p.add_argument("--script", help="本地音源脚本路径（支持普通 js 与 gz_ 压缩脚本）")
+    p.add_argument("--refresh-script", action="store_true", help="启动前强制重新下载音源脚本缓存")
     p.set_defaults(func=cmd_standalone)
     p_alias = sub.add_parser("standalone", help="同 web：一体化网页音乐服务（upstream 兼容名字）")
     p_alias.add_argument("--port", type=int)
     p_alias.add_argument("--host")
     p_alias.add_argument("--data-dir")
     p_alias.add_argument("--no-autodj", action="store_true")
+    p_alias.add_argument("--script-url")
+    p_alias.add_argument("--script")
+    p_alias.add_argument("--refresh-script", action="store_true")
     p_alias.set_defaults(func=cmd_standalone)
 
     p = sub.add_parser("remote", help="打印带令牌的访问链接（本机/局域网/Tailscale）与终端二维码")

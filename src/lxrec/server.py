@@ -1937,7 +1937,11 @@ def make_handler(app: App):
                         "id": it.get("id"), "songmid": it.get("songmid"), "source": it.get("source"),
                         "interval": it.get("interval"), "img": it.get("img"), "meta": it.get("meta") or {},
                     } for it in (res.get("items") or [])]
-                    return self._send(200, {"ok": True, "source": res.get("source"), "items": items})
+                    return self._send(200, {
+                        "ok": True, "source": res.get("source"), "requested_source": res.get("requested_source") or "",
+                        "fallback": bool(res.get("fallback", False)), "errors": res.get("errors") or [],
+                        "items": items,
+                    })
                 if url.path == "/api/player/audio":
                     if app.mode != "server" or not hasattr(app.adapter, "player"):
                         return self._send(404, {"error": "当前不是 server 网页播放器模式"})
@@ -2104,8 +2108,10 @@ def make_handler(app: App):
                     except source_host.SourceHostError as exc:
                         return self._send(503, {"error": str(exc)})
                     if not play_later:
-                        # 用户主动搜歌点播：登记为主动点播，避免 Auto-DJ 误判为滑歌接管
-                        tr = app.catalog.lookup_key(str(item.get("name") or ""), str(item.get("singer") or ""))
+                        # 用户主动搜歌点播：按实际播放的歌曲登记为主动点播，避免 Auto-DJ 误判为滑歌接管
+                        state_obj = st.get("state") if isinstance(st, dict) and isinstance(st.get("state"), dict) else (st or {})
+                        tr = app.catalog.lookup_key(str(state_obj.get("name") or item.get("name") or ""),
+                                                    str(state_obj.get("singer") or item.get("singer") or ""))
                         if tr is not None:
                             app.autodj.on_track_played_now(tr.id)
                     return self._send(200, {"ok": True, "player": app.player_state(), "state": st})

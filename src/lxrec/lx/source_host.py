@@ -1,10 +1,11 @@
 """无头音源解析服务的 Python 客户端与本机进程管理。
 
-Node 端 `source_host.mjs` 加载洛雪同款自定义音源脚本（user_api.json 的 gz_ 脚本），
-在独立进程里暴露 /health /search /resolve；仅监听 127.0.0.1，由 lxrec 后端调用。
+Node 端 `source_host.mjs` 加载洛雪同款自定义音源脚本（脚本 URL 下载缓存 / 本地 .js 或 gz_ 脚本 /
+user_api.json），在独立进程里暴露 /health /search /resolve；仅监听 127.0.0.1，由 lxrec 后端调用。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -87,6 +88,87 @@ def script_file_path(cfg: Config) -> Optional[Path]:
     return p
 
 
+def script_url(cfg: Config) -> str:
+    return str(cfg.get("source.script_url", "") or "").strip()
+
+
+def cache_path(cfg: Config, url: Optional[str] = None) -> Path:
+    """脚本 URL 的本地缓存路径：默认 URL 用 source.cache_file；其它 URL 用内容寻址文件名，互不覆盖。"""
+    primary = script_url(cfg)
+    target = str(url or primary or "").strip()
+    configured = str(cfg.get("source.cache_file", "source_cache/lx-source.js") or "source_cache/lx-source.js")
+    base = Path(configured).expanduser()
+    if not base.is_absolute():
+        base = cfg.path("paths.data_dir") / base
+    if target and target != primary:
+        digest = hashlib.sha1(target.encode("utf-8")).hexdigest()[:10]
+        base = base.with_name(f"{base.stem}-{digest}{base.suffix or '.js'}")
+    return base
+
+
+def _download_script(url: str, timeout: float = 20.0) -> str:
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "lxrec/0.3 (headless lx-music-source fetcher)",
+        "Accept": "text/javascript, application/javascript, */*",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024 + 1)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise SourceHostError(f"下载音源脚本失败（{url}）：{type(exc).__name__}: {exc}") from exc
+    if len(raw) > 2 * 1024 * 1024:
+        raise SourceHostError(f"音源脚本过大（>2MB）：{url}")
+    text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        raise SourceHostError(f"音源脚本为空：{url}")
+    if not text.startswith("gz_") and text.lstrip().startswith("<"):
+        raise SourceHostError(f"下载到的不是音源脚本（看起来是 HTML 错误页）：{url}")
+    return text
+
+
+def fetch_script(cfg: Config, url: Optional[str] = None, *, force: bool = False,
+                 timeout: float = 20.0) -> Path:
+    """下载并缓存自定义音源脚本（支持普通 .js 与 gz_ 压缩脚本）；过期后刷新，下载失败可用旧缓存。"""
+    primary = str(url or script_url(cfg) or "").strip()
+    if not primary:
+        raise SourceHostError("未配置 source.script_url")
+    cache = cache_path(cfg, primary)
+    meta_path = cache.with_name(cache.name + ".meta.json")
+    ttl = float(cfg.get("source.cache_ttl_seconds", 86400) or 86400)
+    now = time.time()
+    meta: Dict[str, Any] = {}
+    try:
+        meta = json.loads(meta_path.read_text("utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    if cache.exists() and not force:
+        fresh = (now - cache.stat().st_mtime) < ttl
+        same_url = (not meta) or (meta.get("url") == primary)
+        if fresh and same_url:
+            return cache
+    urls = [primary]
+    for extra in (cfg.get("source.script_url_fallbacks", []) or []):
+        extra = str(extra or "").strip()
+        if extra and extra not in urls:
+            urls.append(extra)
+    errors = []
+    for u in urls:
+        try:
+            text = _download_script(u, timeout=timeout)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(cache.name + f".tmp.{os.getpid()}")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, cache)
+            meta_path.write_text(json.dumps({"url": primary, "fetched_from": u, "fetched_at": now},
+                                            ensure_ascii=False), encoding="utf-8")
+            return cache
+        except SourceHostError as exc:
+            errors.append(str(exc))
+    if cache.exists() and (meta.get("url") == primary or not meta):
+        return cache                                    # 网络失败时回退到旧缓存（同 URL）
+    raise SourceHostError("；".join(errors) or f"无法下载音源脚本：{primary}")
+
+
 def ensure_running(cfg: Config, timeout: Optional[float] = None) -> Dict[str, Any]:
     """确保本机解析服务在跑：已有 /health 直接返回，否则后台拉起 Node 进程并等待就绪。"""
     global _proc
@@ -101,13 +183,23 @@ def ensure_running(cfg: Config, timeout: Optional[float] = None) -> Dict[str, An
     args = [node_path, str(script), "--host", _host(cfg), "--port", str(_port(cfg))]
     sf = script_file_path(cfg)
     sj = script_json_path(cfg)
+    surl = script_url(cfg)
     if sf is not None:
         if not sf.exists():
             raise SourceHostError(f"找不到自定义音源脚本文件：{sf}")
         args += ["--script", str(sf)]
+    elif surl:
+        try:
+            cache = fetch_script(cfg, surl)
+            args += ["--script", str(cache)]
+        except SourceHostError as exc:
+            if sj is not None and sj.exists():
+                args += ["--script-json", str(sj)]      # 下载失败且无缓存：退回本地洛雪 user_api.json
+            else:
+                raise
     elif sj is not None:
         if not sj.exists():
-            raise SourceHostError(f"找不到洛雪自定义音源配置：{sj}（可在 config 里设置 source.script 指向 .js 文件）")
+            raise SourceHostError(f"找不到洛雪自定义音源配置：{sj}（可在 config 里设置 source.script 指向 .js 文件或 source.script_url）")
         args += ["--script-json", str(sj)]
     api_id = str(cfg.get("source.api_id", "") or "")
     if api_id:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .catalog import to_simplified
 from .lx import openapi, source_host
 from .webplayer import WebCollector, WebPlayer
 
@@ -154,10 +155,11 @@ class WebAdapter:
         if source:
             attempts.append({"source": source, "song_id": song_id})
         attempts.append({"source": None, "song_id": None})
+        search_name, search_singer, search_album = to_simplified(name), to_simplified(singer), to_simplified(album)
         for att in attempts:
             try:
                 res = source_host.resolve(self.cfg, source=att["source"], song_id=att["song_id"],
-                                          name=name, singer=singer, album=album, quality=quality)
+                                          name=search_name, singer=search_singer, album=search_album, quality=quality)
                 url = str(res.get("url") or "")
                 if not url:
                     raise source_host.SourceHostError("解析结果没有 URL")
@@ -325,15 +327,24 @@ class WebAdapter:
         album = str(item.get("albumName") or item.get("album") or "").strip()
         if not name and not song_id:
             raise ValueError("缺少歌曲名或 ID")
-        res = source_host.resolve(self.cfg, source=source, song_id=song_id, name=name, singer=singer,
-                                  album=album, meta=item.get("meta") if isinstance(item.get("meta"), dict) else None,
+        res = source_host.resolve(self.cfg, source=source, song_id=song_id, name=to_simplified(name),
+                                  singer=to_simplified(singer), album=to_simplified(album),
+                                  meta=item.get("meta") if isinstance(item.get("meta"), dict) else None,
                                   item=item, quality=str(self.cfg.get("source.quality", "320k") or "320k"))
+        used_source = str(res.get("source") or source or "")
+        resolved_item = res.get("item") or {}
+        # 跨源降级时以实际解析到的歌曲元数据为准（避免页面显示 qs 的《晴天（杰伦）》但播的是 kw 的《晴天》）
+        fallback = bool(source and used_source and used_source != source)
+        if fallback or not name:
+            name = str(resolved_item.get("name") or name)
+            singer = str(resolved_item.get("singer") or singer)
+            album = str(resolved_item.get("albumName") or album)
+        resolved_id = resolved_item.get("id") or song_id or name
         track = {
-            "track_id": f"srch:{res.get('source') or source}:{song_id or name}",
-            "name": name or str((res.get("item") or {}).get("name") or ""),
-            "singer": singer or str((res.get("item") or {}).get("singer") or ""),
-            "album": album, "duration": _duration_from_interval(item.get("interval") or (res.get("item") or {}).get("interval") or ""),
-            "url": str(res.get("url") or ""), "source": str(res.get("source") or source or ""),
+            "track_id": f"srch:{used_source}:{resolved_id}",
+            "name": name, "singer": singer,
+            "album": album, "duration": _duration_from_interval(resolved_item.get("interval") or item.get("interval") or ""),
+            "url": str(res.get("url") or ""), "source": used_source or "",
             "recommend_source": "manual_search", "strategy_id": "web_search", "rank_position": None,
         }
         if play_later:

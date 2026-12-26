@@ -12,7 +12,13 @@
   "source": {
     "host": "127.0.0.1",
     "port": 23350,
-    "script": "/scripts/lx-source.js",
+    "script_url": "https://raw.githubusercontent.com/pdone/lx-music-source/main/feichangdao/latest.js",
+    "script_url_fallbacks": [
+      "https://gh-proxy.org/raw.githubusercontent.com/pdone/lx-music-source/main/feichangdao/latest.js"
+    ],
+    "cache_file": "source_cache/feichangdao.js",
+    "cache_ttl_seconds": 86400,
+    "script": "",
     "quality": "320k"
   }
 }

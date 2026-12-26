@@ -1306,7 +1306,11 @@ async function playerSearch() {
     const r = await api("GET", `/api/player/search?${params.toString()}`);
     state.playerSearchItems = r.items || [];
     renderPlayerSearchItems();
-    playerMsg(`找到 ${state.playerSearchItems.length} 首（音源 ${r.source || srcEl.value || "自动"}）`, state.playerSearchItems.length ? "ok" : "warn");
+    const via = r.fallback && r.requested_source
+      ? `（请求的 ${r.requested_source} 不可用，已自动降级到 ${r.source}）`
+      : "";
+    playerMsg(`找到 ${state.playerSearchItems.length} 首（音源 ${r.source || srcEl.value || "自动"}）${via}`,
+      state.playerSearchItems.length ? "ok" : "warn");
   } catch (e) {
     state.playerSearchItems = [];
     renderPlayerSearchItems();

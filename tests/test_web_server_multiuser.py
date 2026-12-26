@@ -98,6 +98,133 @@ class StoreMigrationAndScope(unittest.TestCase):
                 inner.close()
 
 
+class SourceHostScriptSources(unittest.TestCase):
+    def test_fetch_script_url_caches_and_falls_back_to_stale_cache(self):
+        import http.server
+        hits = {"n": 0}
+        body = b"/* @name TestSource @version 9.9 */\nconst { EVENT_NAMES, on, send } = globalThis.lx; ..."
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits["n"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *a):
+                pass
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/latest.js"
+        with tempfile.TemporaryDirectory() as td:
+            cfg = (Config.load().override("paths.data_dir", td).override("source.script", "")
+                   .override("source.script_url", url).override("source.script_url_fallbacks", [])
+                   .override("source.cache_file", "source_cache/test.js").override("source.cache_ttl_seconds", 3600))
+            try:
+                cache = source_host.fetch_script(cfg, force=True)
+                self.assertEqual(cache.read_text("utf-8"), body.decode("utf-8"))
+                self.assertTrue(cache.exists())
+                self.assertEqual(hits["n"], 1)
+                # TTL 内再次调用直接用缓存，不再请求网络
+                self.assertEqual(source_host.fetch_script(cfg), cache)
+                self.assertEqual(hits["n"], 1)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+            # 网络不可用但旧缓存同 URL：force 刷新失败也要回退到旧缓存
+            cache2 = source_host.fetch_script(cfg, force=True)
+            self.assertEqual(cache2.read_text("utf-8"), body.decode("utf-8"))
+            # 换成另一个 URL 且无缓存可回退：必须明确报错，不静默用旧脚本
+            cfg_other = cfg.override("source.script_url", url + "?v=2")
+            with self.assertRaises(source_host.SourceHostError):
+                source_host.fetch_script(cfg_other, force=True)
+
+    def test_node_host_loads_gz_script_and_falls_back_across_sources(self):
+        import shutil
+        import socket
+        import subprocess
+        import urllib.parse
+        import zlib
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("没有安装 node")
+        fake = r"""
+const { EVENT_NAMES, request, on, send } = globalThis.lx
+on(EVENT_NAMES.request, async ({ action, source, info }) => {
+  if (action === 'search') {
+    if (source === 'kw') return [{ name: '晴天', singer: '周杰伦', id: '1', source: 'kw', interval: '00:00' }]
+    throw new Error(source + ' search down')
+  }
+  if (action === 'musicUrl') {
+    if (source === 'kw') return 'http://33000.example/a.mp3'
+    throw new Error(source + ' url down')
+  }
+  throw new Error('unsupported ' + action)
+})
+send(EVENT_NAMES.inited, {
+  sources: {
+    wy: { name: 'wy', actions: ['search', 'musicUrl'] },
+    kw: { name: 'kw', actions: ['search', 'musicUrl'] },
+  },
+})
+"""
+        packed = "gz_" + __import__("base64").b64encode(zlib.compress(fake.encode("utf-8"))).decode("ascii")
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "gz-source.js"
+            script.write_text(packed, encoding="utf-8")
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.close()
+            proc = subprocess.Popen([node, str(Path(__file__).resolve().parents[1] / "src" / "lxrec" / "lx" / "source_host.mjs"),
+                                     "--port", str(port), "--script", str(script)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                health = None
+                for _ in range(40):
+                    try:
+                        with urlopen(base + "/health", timeout=1) as r:
+                            health = json.loads(r.read())
+                        break
+                    except Exception:
+                        time.sleep(0.1)
+                self.assertIsNotNone(health, "gz_ 脚本未能加载")
+                self.assertTrue(health["inited"])
+                self.assertIn("wy", health["sources"])
+                q = urllib.parse.urlencode({"source": "wy", "q": "晴天", "limit": 2})
+                with urlopen(base + "/search?" + q, timeout=5) as r:
+                    res = json.loads(r.read())
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["source"], "kw")           # wy 搜索失败 -> 自动降级 kw
+                self.assertTrue(res["fallback"])
+                self.assertTrue(any("wy:" in e for e in res["errors"]))
+                q = urllib.parse.urlencode({"source": "wy", "id": "x1", "name": "晴天", "singer": "周杰伦"})
+                with urlopen(base + "/resolve?" + q, timeout=5) as r:
+                    res = json.loads(r.read())
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["source"], "kw")            # wy 解析失败 -> 自动降级 kw
+                self.assertEqual(res["url"], "http://33000.example/a.mp3")
+                self.assertTrue(res["fallback"])
+                self.assertTrue(any("wy:" in e for e in res["attempts"]))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+
+    def test_cli_accepts_script_url_and_script_overrides(self):
+        from lxrec.cli import build_parser
+        parser = build_parser()
+        args = parser.parse_args(["web", "--script-url", "https://example.com/x.js", "--port", "23345"])
+        self.assertEqual(args.script_url, "https://example.com/x.js")
+        self.assertEqual(args.port, 23345)
+        args2 = parser.parse_args(["serve", "--script", "/tmp/a.js", "--refresh-script"])
+        self.assertEqual(args2.script, "/tmp/a.js")
+        self.assertTrue(args2.refresh_script)
+
+
 class ServiceStagePreservesOnlineDb(unittest.TestCase):
     def test_stage_runtime_never_overwrites_existing_online_db(self):
         from lxrec.lx import service
